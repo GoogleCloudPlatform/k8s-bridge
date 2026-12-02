@@ -245,7 +245,7 @@ func TestReconcile_SlurmUnavailable_KeepsExistingJobSet(t *testing.T) {
 }
 
 func TestReconcile_Idempotency(t *testing.T) {
-	existingJobSet := newTestJobSet("slurm-job-" + reconJobIDStr).build()
+	existingJobSet := newReconTestJobSet().build()
 
 	job := newReconTestJob().
 		withNodes(2).
@@ -3009,4 +3009,141 @@ func TestReconcile_WorkloadMixingAvailabilityGate(t *testing.T) {
 		}
 		env.verifySlurmUnhold()
 	})
+
+	t.Run("Skips StatusJobSetMissing while unavailable and cancels once Available=True", func(t *testing.T) {
+		job := newReconTestJob().
+			withJobState(slurmapi.V0044JobInfoJobStatePENDING).
+			withHold(false).
+			withTranslatedJobMarkers().
+			build()
+		env := newReconcileTestEnv(t, markUnavailable, withPendingSlurmJobs(job))
+		initFailed := env.jobsSyncCount(metrics.StatusError, metrics.ReasonJobSetFailed)
+
+		// 1. Unavailable -> missing JobSet does not cancel the Slurm job.
+		res, err := env.reconcile()
+		if err != nil || res != (ctrl.Result{}) {
+			t.Fatalf("First reconcile = (%v, %v), want (empty, nil)", res, err)
+		}
+		env.verifyNoSlurmUpdates()
+		if got := env.jobsSyncCount(metrics.StatusError, metrics.ReasonJobSetFailed); got != initFailed {
+			t.Errorf("Expected JobsSync(jobset_failed) delta 0 while unavailable, got %f", got-initFailed)
+		}
+
+		// 2. Available=True -> missing JobSet cancels the Slurm job as normal.
+		wmKey := types.NamespacedName{Namespace: reconNamespace, Name: reconWmName}
+		var latestWM k8sbridgev1alpha1.WorkloadMixing
+		if err := env.baseClient.Get(t.Context(), wmKey, &latestWM); err != nil {
+			t.Fatalf("Failed to get WorkloadMixing: %v", err)
+		}
+		latestWM.Status.Conditions[0].Status = metav1.ConditionTrue
+		latestWM.Status.Conditions[0].Reason = testReasonReconciled
+		if err := env.baseClient.Update(t.Context(), &latestWM); err != nil {
+			t.Fatalf("Failed to update WorkloadMixing: %v", err)
+		}
+
+		res, err = env.reconcile()
+		if err != nil || res != (ctrl.Result{}) {
+			t.Fatalf("Recovery reconcile = (%v, %v), want (empty, nil)", res, err)
+		}
+		env.verifySlurmCancellation(ReasonJobSetMissing)
+		if got := env.jobsSyncCount(metrics.StatusError, metrics.ReasonJobSetFailed); got != initFailed+1 {
+			t.Errorf("Expected JobsSync(jobset_failed) delta +1 after recovery, got %f", got-initFailed)
+		}
+	})
+
+	t.Run("Handles StatusJobSetDeleting for owned JobSet even when WorkloadMixing is unavailable", func(t *testing.T) {
+		job := newReconTestJob().
+			withJobState(slurmapi.V0044JobInfoJobStateRUNNING).
+			withHold(false).
+			withTranslatedJobMarkers().
+			build()
+		deletingJS := newReconTestJobSet().
+			withSlurmdReplicas(1).
+			withDeletionTimestamp().
+			build()
+		env := newReconcileTestEnv(t, markUnavailable, withExtraObjects(deletingJS), withPendingSlurmJobs(job))
+
+		res, err := env.reconcile()
+		if err != nil || res != (ctrl.Result{}) {
+			t.Fatalf("Reconcile() = (%v, %v), want (empty, nil)", res, err)
+		}
+		env.verifySlurmCancellation(ReasonJobSetMissing)
+		env.verifySlurmNodesDeleted("slurm-job-12345-slurmd-0-0")
+		env.verifyJobSetNotFound()
+	})
+}
+
+func TestReconcile_UnownedJobSet_Skipped(t *testing.T) {
+	newOtherWMJobSet := func() *testJobSetBuilder {
+		return newTestJobSet("slurm-job-" + reconJobIDStr).
+			withFinalizers(FinalizerJobSet).
+			withSlurmdReplicas(1).
+			withLabels(map[string]string{
+				LabelKueueQueue:     "other-queue",
+				LabelSlurmJobID:     reconJobIDStr,
+				LabelSlurmPartition: reconPartitionName,
+			}).
+			withOwnerReference(metav1.OwnerReference{
+				Kind: KindWorkloadMixing,
+				Name: "other-wm",
+				UID:  types.UID("other-wm-uid"),
+			})
+	}
+
+	tests := []struct {
+		name       string
+		existingJS *jobsetv1alpha2.JobSet
+		job        *slurmclienttypes.V0044JobInfo
+		deleteWM   bool
+	}{
+		{
+			name: "reconcileActiveJob skips unowned JobSet without mutating or falling through to reconcileNewJob",
+			existingJS: newOtherWMJobSet().
+				withCondition(string(jobsetv1alpha2.JobSetCompleted), metav1.ConditionTrue).
+				build(),
+			job: newReconTestJob().withAutoHold().build(),
+		},
+		{
+			name:       "releaseFinalizerForDeletingJobSet keeps finalizer on unowned deleting JobSet",
+			existingJS: newOtherWMJobSet().withDeletionTimestamp().build(),
+			deleteWM:   true,
+		},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			opts := []reconcileEnvOpt{withExtraObjects(tc.existingJS)}
+			if tc.job != nil {
+				opts = append(opts, withPendingSlurmJobs(tc.job))
+			}
+			env := newReconcileTestEnv(t, opts...)
+			if tc.deleteWM {
+				if err := env.baseClient.Delete(t.Context(), env.wm); err != nil {
+					t.Fatalf("Failed to delete WorkloadMixing: %v", err)
+				}
+			}
+
+			before := env.getJobSet()
+			initDiscovered := env.jobsDiscoveredCount()
+			initCompleted := env.jobsSyncCount(metrics.StatusSuccess, metrics.ReasonJobSetCompleted)
+			initFailed := env.jobsSyncCount(metrics.StatusError, metrics.ReasonJobSetFailed)
+
+			res, err := env.reconcile()
+			if err != nil || res != (ctrl.Result{}) {
+				t.Fatalf("Reconcile() = (%v, %v), want (empty, nil)", res, err)
+			}
+
+			env.verifyJobSetUnchanged(before)
+			env.verifyNoSlurmUpdates()
+			if got := env.jobsDiscoveredCount(); got != initDiscovered {
+				t.Errorf("Expected JobsDiscovered delta 0, got %f", got-initDiscovered)
+			}
+			if got := env.jobsSyncCount(metrics.StatusSuccess, metrics.ReasonJobSetCompleted); got != initCompleted {
+				t.Errorf("Expected JobsSync(completed) delta 0, got %f", got-initCompleted)
+			}
+			if got := env.jobsSyncCount(metrics.StatusError, metrics.ReasonJobSetFailed); got != initFailed {
+				t.Errorf("Expected JobsSync(jobset_failed) delta 0, got %f", got-initFailed)
+			}
+		})
+	}
 }

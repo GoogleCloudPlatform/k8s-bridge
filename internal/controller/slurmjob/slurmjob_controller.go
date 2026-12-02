@@ -350,7 +350,7 @@ func (r *SlurmJobReconciler) Reconcile(ctx context.Context, req ctrl.Request) (c
 	}
 	if done {
 		if state.FinalizeDeletingJobSet {
-			if err := r.releaseFinalizerForDeletingJobSet(ctx, req.Namespace, jobID, state.SlurmClient); err != nil {
+			if err := r.releaseFinalizerForDeletingJobSet(ctx, req.Namespace, wmName, state.WM, jobID, state.SlurmClient); err != nil {
 				return ctrl.Result{}, err
 			}
 		}
@@ -422,7 +422,7 @@ func (r *SlurmJobReconciler) fetchState(ctx context.Context, namespace, wmName, 
 			// The Slurm cluster is gone together with its dynamic nodes, so a deleting JobSet is finalized
 			// without node cleanup instead of blocking its deletion forever.
 			logger.Info("Slurm Controller not found, skipping reconciliation", "slurmController", controllerKey)
-			return slurmJobState{FinalizeDeletingJobSet: true}, ReconciliationDone, nil
+			return slurmJobState{WM: wm, FinalizeDeletingJobSet: true}, ReconciliationDone, nil
 		}
 		logger.Info("Slurm client not found in ClientMap, requeuing Slurm job", "slurmController", controllerKey, "requeueAfter", 5*time.Second)
 		return slurmJobState{Result: ctrl.Result{RequeueAfter: 5 * time.Second}}, ReconciliationDone, nil
@@ -438,7 +438,7 @@ func (r *SlurmJobReconciler) fetchState(ctx context.Context, namespace, wmName, 
 			// Return nil to avoid entering an infinite exponential backoff retry loop. A deleting
 			// JobSet is finalized by the caller; JobTeardownReconciler handles other orphaned JobSets.
 			logger.Info("Slurm job not found in Slurm, skipping reconciliation")
-			return slurmJobState{SlurmClient: slurmClient, FinalizeDeletingJobSet: true}, ReconciliationDone, nil
+			return slurmJobState{WM: wm, SlurmClient: slurmClient, FinalizeDeletingJobSet: true}, ReconciliationDone, nil
 		}
 		return slurmJobState{Result: ctrl.Result{}}, ReconciliationDone, fmt.Errorf("failed to fetch job info from Slurm: %w", err)
 	}
@@ -446,11 +446,13 @@ func (r *SlurmJobReconciler) fetchState(ctx context.Context, namespace, wmName, 
 	return slurmJobState{WM: wm, SlurmClient: slurmClient, JobInfo: &jobInfo, Result: ctrl.Result{}}, ReconciliationContinue, nil
 }
 
-// releaseFinalizerForDeletingJobSet finalizes the JobSet of the given Slurm job if it is being deleted.
-// A nil slurmClient skips dynamic node cleanup.
+// releaseFinalizerForDeletingJobSet finalizes the JobSet of the given Slurm job if it is being
+// deleted and owned by the requesting WorkloadMixing. A nil slurmClient skips dynamic node cleanup.
 func (r *SlurmJobReconciler) releaseFinalizerForDeletingJobSet(
 	ctx context.Context,
 	namespace string,
+	wmName string,
+	wm *k8sbridgev1alpha1.WorkloadMixing,
 	jobID string,
 	slurmClient slurmclient.Client,
 ) error {
@@ -460,6 +462,14 @@ func (r *SlurmJobReconciler) releaseFinalizerForDeletingJobSet(
 		return client.IgnoreNotFound(err)
 	}
 	if !isJobSetDeleting(js) {
+		return nil
+	}
+	owner := wm
+	if owner == nil {
+		owner = &k8sbridgev1alpha1.WorkloadMixing{ObjectMeta: metav1.ObjectMeta{Name: wmName}}
+	}
+	if !isJobSetOwnedByWM(js, owner) {
+		log.FromContext(ctx).V(1).Info("JobSet is not owned by this WorkloadMixing, skipping finalization", "jobSet", key.Name)
 		return nil
 	}
 	return finalizeJobSet(ctx, r.Client, slurmClient, js, r.getSlurmCallTimeout())
@@ -603,6 +613,10 @@ func (r *SlurmJobReconciler) reconcileActiveJob(
 	if err != nil {
 		return ReconciliationDone, ctrl.Result{}, err
 	}
+	if existingJS != nil && !isJobSetOwnedByWM(existingJS, wm) {
+		logger.V(1).Info("JobSet is not owned by this WorkloadMixing, skipping reconciliation", "jobSet", jobSetName)
+		return ReconciliationDone, ctrl.Result{}, nil
+	}
 
 	status := activeJobStatus(jobInfo, existingJS)
 	logger.V(1).Info("Evaluated active Slurm job status",
@@ -621,6 +635,10 @@ func (r *SlurmJobReconciler) reconcileActiveJob(
 		return r.handleTerminalJobSet(ctx, wm, slurmClient, jobInfo, existingJS, partition, ReasonJobSetFailed)
 
 	case StatusJobSetMissing:
+		if !wm.IsAvailable() {
+			logger.V(1).Info("WorkloadMixing is not available, skipping missing JobSet cancellation", "jobSet", jobSetName, "partition", partition)
+			return ReconciliationDone, ctrl.Result{}, nil
+		}
 		return r.handleMissingJobSet(ctx, wm, slurmClient, jobInfo, jobID, partition)
 	case StatusJobSetDeleting:
 		return r.handleDeletingJobSet(ctx, wm, slurmClient, jobInfo, existingJS, jobID, partition)

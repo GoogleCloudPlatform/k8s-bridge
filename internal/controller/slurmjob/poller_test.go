@@ -1544,13 +1544,33 @@ func TestShouldEmitAdmissionEvent(t *testing.T) {
 			want:       true,
 		},
 		{
-			name:        "Emits StatusJobSetMissing for unheld job without JobSet even when WorkloadMixing is unavailable",
+			name:        "Skips StatusJobSetMissing for unheld Slurm job without JobSet when WorkloadMixing is unavailable",
 			wmAvailable: false,
 			job: newPendingJobBuilder().
 				withHold(false).
 				withStateReason("Resources").
 				build(),
 			existingJS: nil,
+			want:       false,
+		},
+		{
+			name:        "Emits StatusJobSetMissing for unheld Slurm job without JobSet when WorkloadMixing is available",
+			wmAvailable: true,
+			job: newPendingJobBuilder().
+				withHold(false).
+				withStateReason("Resources").
+				build(),
+			existingJS: nil,
+			want:       true,
+		},
+		{
+			name:        "Emits StatusJobSetDeleting for owned deleting JobSet even when WorkloadMixing is unavailable",
+			wmAvailable: false,
+			job: newPendingJobBuilder().
+				withHold(false).
+				withStateReason("Resources").
+				build(),
+			existingJS: newTestJobSet(jobSetName).withDeletionTimestamp().build(),
 			want:       true,
 		},
 	}
@@ -1580,7 +1600,7 @@ func TestPoll_FilterRedundantAdmissionEvents(t *testing.T) {
 			withJobState(slurmapi.V0044JobInfoJobStatePENDING)
 	}
 
-	newOwnedJobSetBuilder := func(ownerUID types.UID) *testJobSetBuilder {
+	newOwnedJobSetBuilder := func(ownerName string, ownerUID types.UID) *testJobSetBuilder {
 		return newTestJobSet(jobSetName).
 			withNamespace(testNamespace).
 			withLabels(map[string]string{
@@ -1590,7 +1610,7 @@ func TestPoll_FilterRedundantAdmissionEvents(t *testing.T) {
 			withOwnerReference(metav1.OwnerReference{
 				APIVersion: k8sbridgev1alpha1.GroupVersion.String(),
 				Kind:       KindWorkloadMixing,
-				Name:       testWMName,
+				Name:       ownerName,
 				UID:        ownerUID,
 			})
 	}
@@ -1607,18 +1627,27 @@ func TestPoll_FilterRedundantAdmissionEvents(t *testing.T) {
 				withHold(false).
 				withStateReason("Resources").
 				build(),
-			existingJS: newOwnedJobSetBuilder(testWMUID).withSuspend(false).build(),
+			existingJS: newOwnedJobSetBuilder(testWMName, testWMUID).withSuspend(false).build(),
 			wantEmit:   false,
 		},
 		{
-			name: "Emits when PENDING job has existing JobSet with mismatched owner UID (not owned by WM)",
+			name: "Skips when PENDING Slurm job has existing JobSet with mismatched owner UID (not owned by WM)",
 			job: *newPendingJobBuilder().
 				withHold(true).
 				withStateReason(ReasonJobHeldUser).
 				withComment(AutoHoldMarker).
 				build(),
-			existingJS: newOwnedJobSetBuilder("stale-wm-uid").withSuspend(true).build(),
-			wantEmit:   true,
+			existingJS: newOwnedJobSetBuilder(testWMName, "stale-wm-uid").withSuspend(true).build(),
+			wantEmit:   false,
+		},
+		{
+			name: "Skips when PENDING unheld Slurm job has existing JobSet owned by another WorkloadMixing",
+			job: *newPendingJobBuilder().
+				withHold(false).
+				withStateReason("Resources").
+				build(),
+			existingJS: newOwnedJobSetBuilder("other-wm", "other-wm-uid").withSuspend(false).build(),
+			wantEmit:   false,
 		},
 	}
 

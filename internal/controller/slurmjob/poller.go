@@ -443,7 +443,8 @@ func shouldEmitAdmissionEvent(
 	existingJS *jobsetv1alpha2.JobSet,
 ) bool {
 	status := activeJobStatus(job, existingJS)
-	if status == StatusNewJob {
+	switch status {
+	case StatusNewJob:
 		if !wmAvailable {
 			return false
 		}
@@ -451,8 +452,13 @@ func shouldEmitAdmissionEvent(
 			return true
 		}
 		return !isJobExplicitlyHeld(job)
+	case StatusJobSetMissing:
+		return wmAvailable
+	case StatusNoAction:
+		return false
+	default:
+		return true
 	}
-	return status != StatusNoAction
 }
 
 func (p *SlurmPoller) processPendingJobsForWM(
@@ -470,9 +476,7 @@ func (p *SlurmPoller) processPendingJobsForWM(
 
 	jobSetsByName := make(map[string]*jobsetv1alpha2.JobSet, len(jobSets))
 	for i := range jobSets {
-		if isJobSetOwnedByWM(&jobSets[i], wm) {
-			jobSetsByName[jobSets[i].Name] = &jobSets[i]
-		}
+		jobSetsByName[jobSets[i].Name] = &jobSets[i]
 	}
 
 	for i := range jobList.Items {
@@ -494,6 +498,9 @@ func (p *SlurmPoller) processPendingJobsForWM(
 				jobIDStr := strconv.Itoa(int(jobID))
 				jobSetName := jobSetNameForJobID(jobIDStr)
 				existingJS := jobSetsByName[jobSetName]
+				if existingJS != nil && !isJobSetOwnedByWM(existingJS, wm) {
+					continue
+				}
 				if !shouldEmitAdmissionEvent(wm.IsAvailable(), job, existingJS) {
 					continue
 				}
