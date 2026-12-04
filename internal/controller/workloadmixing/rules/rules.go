@@ -56,6 +56,7 @@ func GetRules() []ValidationRule {
 		SlurmControllerRule{},
 		SlurmRestAPIRule{},
 		PartitionConflictRule{},
+		LocalQueueRule{},
 	}
 }
 

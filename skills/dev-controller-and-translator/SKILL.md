@@ -19,7 +19,7 @@ description: >-
 Before editing Go controller, translator, or metrics packages, inspect the target package in `cmd/` or `internal/`:
 - `cmd/main.go`: Manager entrypoint, CLI flags, event channels, and runnable registration.
 - `internal/clientmap/` & `internal/controller/slurmclientsync/`: `ClientMap` and `SlurmClientReconciler` (JWT minting/refresh).
-- `internal/controller/workloadmixing/`: `WorkloadMixingReconciler` (Slinky `Controller`/`RestApi` validation).
+- `internal/controller/workloadmixing/`: `WorkloadMixingReconciler` (evaluates the `rules.ValidationRule` pipeline for Slinky `Controller`/`RestApi`, partition conflicts, and Kueue `LocalQueue`).
 - `internal/controller/slurmjob/`: `SlurmPoller` (`poller.go`), `SlurmJobReconciler` (`slurmjob_controller.go`), `JobSetTranslator` (`translator.go`), `JobTeardownReconciler` (`teardown_reconciler.go`), and cleanup utilities (`slurm_utils.go`).
 - `internal/metrics/metrics.go`: Prometheus metrics (paired with `README.md` `## Metrics & Monitoring`).
 
@@ -40,7 +40,7 @@ Before editing Go controller, translator, or metrics packages, inspect the targe
 
 1. **Slurm REST Client Sync & `WorkloadMixing` Status (`internal/controller/slurmclientsync/`, `internal/controller/workloadmixing/`):**
    - In `slurmclient_controller.go`, keep `slurmclient` informer caching disabled (`DisableFor` live Slurm types) and refresh JWTs in `ClientMap` ahead of expiry.
-   - In `workloadmixing_controller.go`, validate both the Slinky `Controller` CR and matching `RestApi` CR (`spec.controllerRef`) before setting `Available=True`.
+   - In `workloadmixing_controller.go`, evaluate the `rules.ValidationRule` pipeline (Slinky `Controller`, matching `RestApi`, cross-`WorkloadMixing` partition conflicts, and Kueue `LocalQueue`) before setting `Available=True`.
 2. **Polling, Admission, Reconciliation & Teardown (`internal/controller/slurmjob/`):**
    - In `poller.go`, poll once per unique Slinky `ControllerRef` per tick and skip finalized `JobSet`s.
    - In `slurmjob_controller.go` and `slurm_utils.go`, preserve explicit user/admin hold deferral (`isJobExplicitlyHeld` in `translator.go`), idempotent `JobSet` creation, `JobTranslationFailed` events, and deleting-`JobSet` finalization when the Slurm job, `WorkloadMixing`, or `Controller` is gone (`fetchState` / `releaseFinalizerForDeletingJobSet`).
