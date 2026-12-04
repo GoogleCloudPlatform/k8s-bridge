@@ -10,7 +10,7 @@ The `k8s-bridge` detects Slurm jobs in a `HOLD` state on specific partitions, cr
 - Helm 3.0.0+
 - [cert-manager](https://cert-manager.io/) installed on the cluster.
 - [Slurm Operator](https://github.com/SlinkyProject/slurm-operator) installed on the cluster.
-- [Kueue](https://kueue.sigs.k8s.io/) installed on the cluster.
+- [Kueue](https://kueue.sigs.k8s.io/) v0.15+ installed on the cluster.
 
 ## Installation
 

@@ -81,6 +81,14 @@ rules:
   - patch
   - update
 - apiGroups:
+  - kueue.x-k8s.io
+  resources:
+  - localqueues
+  verbs:
+  - get
+  - list
+  - watch
+- apiGroups:
   - slinky.slurm.net
   resources:
   - controllers

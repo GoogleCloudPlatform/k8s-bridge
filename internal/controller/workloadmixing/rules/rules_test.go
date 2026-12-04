@@ -26,12 +26,14 @@ import (
 	corev1 "k8s.io/api/core/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime"
+	"sigs.k8s.io/controller-runtime/pkg/builder"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/client/fake"
 	"sigs.k8s.io/controller-runtime/pkg/client/interceptor"
 	"sigs.k8s.io/controller-runtime/pkg/event"
 
 	k8sbridgev1alpha1 "github.com/GoogleCloudPlatform/k8s-bridge/api/v1alpha1"
+	"github.com/GoogleCloudPlatform/k8s-bridge/internal/utils/refresolver"
 )
 
 const (
@@ -77,13 +79,23 @@ func newTestScheme(t *testing.T) *runtime.Scheme {
 	if err := corev1.AddToScheme(scheme); err != nil {
 		t.Fatalf("failed to add corev1 to scheme: %v", err)
 	}
+	if err := metav1.AddMetaToScheme(scheme); err != nil {
+		t.Fatalf("failed to add metav1 to scheme: %v", err)
+	}
 	return scheme
+}
+
+func newLocalQueueMeta(namespace, name string) *metav1.PartialObjectMetadata {
+	lq := refresolver.NewLocalQueueMeta()
+	lq.Namespace = namespace
+	lq.Name = name
+	return lq
 }
 
 func TestGetRules(t *testing.T) {
 	defaultRules := GetRules()
-	if len(defaultRules) != 3 {
-		t.Fatalf("expected 3 default rules, got %d", len(defaultRules))
+	if len(defaultRules) != 4 {
+		t.Fatalf("expected 4 default rules, got %d", len(defaultRules))
 	}
 	if _, ok := defaultRules[0].(SlurmControllerRule); !ok {
 		t.Errorf("expected rule[0] to be SlurmControllerRule, got %T", defaultRules[0])
@@ -93,6 +105,9 @@ func TestGetRules(t *testing.T) {
 	}
 	if _, ok := defaultRules[2].(PartitionConflictRule); !ok {
 		t.Errorf("expected rule[2] to be PartitionConflictRule, got %T", defaultRules[2])
+	}
+	if _, ok := defaultRules[3].(LocalQueueRule); !ok {
+		t.Errorf("expected rule[3] to be LocalQueueRule, got %T", defaultRules[3])
 	}
 	for i, r := range defaultRules {
 		if _, ok := r.(WatchableRule); !ok {
@@ -608,6 +623,280 @@ func TestPartitionConflictRule_Watch(t *testing.T) {
 	}
 	if w.Matches(nonWMObj, wm) {
 		t.Error("expected Matches to return false for non-WorkloadMixing object")
+	}
+}
+
+func TestLocalQueueRule_Validate(t *testing.T) {
+	ctx := context.Background()
+	scheme := newTestScheme(t)
+
+	newWM := func(mappings ...k8sbridgev1alpha1.PartitionMapping) *k8sbridgev1alpha1.WorkloadMixing {
+		return &k8sbridgev1alpha1.WorkloadMixing{
+			ObjectMeta: metav1.ObjectMeta{
+				Name:      testWMName,
+				Namespace: testNamespace,
+			},
+			Spec: k8sbridgev1alpha1.WorkloadMixingSpec{
+				ControllerRef:     corev1.LocalObjectReference{Name: testControllerName},
+				PartitionsMapping: mappings,
+			},
+		}
+	}
+
+	t.Run("returns nil and makes zero Get calls when partitionsMapping is empty", func(t *testing.T) {
+		getCalls := 0
+		c := fake.NewClientBuilder().WithScheme(scheme).WithInterceptorFuncs(interceptor.Funcs{
+			Get: func(ctx context.Context, cl client.WithWatch, key client.ObjectKey, obj client.Object, opts ...client.GetOption) error {
+				getCalls++
+				return cl.Get(ctx, key, obj, opts...)
+			},
+		}).Build()
+
+		failure, err := (LocalQueueRule{}).Validate(ctx, c, newWM())
+		if err != nil {
+			t.Fatalf("unexpected error: %v", err)
+		}
+		if failure != nil {
+			t.Fatalf("expected nil ValidationFailure, got %+v", failure)
+		}
+		if getCalls != 0 {
+			t.Errorf("expected 0 Get calls, got %d", getCalls)
+		}
+	})
+
+	t.Run("returns nil when all referenced LocalQueues exist and are not terminating", func(t *testing.T) {
+		c := fake.NewClientBuilder().WithScheme(scheme).WithObjects(
+			newLocalQueueMeta(testNamespace, "q1"),
+			newLocalQueueMeta(testNamespace, "q2"),
+		).Build()
+
+		wm := newWM(
+			k8sbridgev1alpha1.PartitionMapping{Partition: "p1", LocalQueue: "q1"},
+			k8sbridgev1alpha1.PartitionMapping{Partition: "p2", LocalQueue: "q2"},
+		)
+		failure, err := (LocalQueueRule{}).Validate(ctx, c, wm)
+		if err != nil {
+			t.Fatalf("unexpected error: %v", err)
+		}
+		if failure != nil {
+			t.Fatalf("expected nil ValidationFailure, got %+v", failure)
+		}
+	})
+
+	t.Run("deduplicates Get calls when multiple partitions reference the same LocalQueue", func(t *testing.T) {
+		getCalls := 0
+		c := fake.NewClientBuilder().WithScheme(scheme).
+			WithObjects(newLocalQueueMeta(testNamespace, "shared-q")).
+			WithInterceptorFuncs(interceptor.Funcs{
+				Get: func(ctx context.Context, cl client.WithWatch, key client.ObjectKey, obj client.Object, opts ...client.GetOption) error {
+					getCalls++
+					return cl.Get(ctx, key, obj, opts...)
+				},
+			}).Build()
+
+		wm := newWM(
+			k8sbridgev1alpha1.PartitionMapping{Partition: "p1", LocalQueue: "shared-q"},
+			k8sbridgev1alpha1.PartitionMapping{Partition: "p2", LocalQueue: "shared-q"},
+		)
+		failure, err := (LocalQueueRule{}).Validate(ctx, c, wm)
+		if err != nil {
+			t.Fatalf("unexpected error: %v", err)
+		}
+		if failure != nil {
+			t.Fatalf("expected nil ValidationFailure, got %+v", failure)
+		}
+		if getCalls != 1 {
+			t.Errorf("expected 1 Get call for deduplicated queue, got %d", getCalls)
+		}
+	})
+
+	t.Run("returns LocalQueueNotFound when queue exists only in another namespace", func(t *testing.T) {
+		c := fake.NewClientBuilder().WithScheme(scheme).
+			WithObjects(newLocalQueueMeta(otherNamespace, "missing-q")).
+			Build()
+
+		wm := newWM(k8sbridgev1alpha1.PartitionMapping{Partition: "p1", LocalQueue: "missing-q"})
+		failure, err := (LocalQueueRule{}).Validate(ctx, c, wm)
+		if err != nil {
+			t.Fatalf("unexpected error: %v", err)
+		}
+		if failure == nil {
+			t.Fatal("expected ValidationFailure, got nil")
+		}
+		if failure.Reason != ReasonLocalQueueNotFound {
+			t.Errorf("expected reason %q, got %q", ReasonLocalQueueNotFound, failure.Reason)
+		}
+		expectedMsg := `LocalQueue "missing-q" not found (partition: "p1")`
+		if failure.Message != expectedMsg {
+			t.Errorf("expected message %q, got %q", expectedMsg, failure.Message)
+		}
+	})
+
+	t.Run("returns LocalQueueNotFound when queue has DeletionTimestamp set", func(t *testing.T) {
+		now := metav1.NewTime(time.Now())
+		terminatingLQ := newLocalQueueMeta(testNamespace, "terminating-q")
+		terminatingLQ.DeletionTimestamp = &now
+		terminatingLQ.Finalizers = []string{testFinalizer}
+
+		c := fake.NewClientBuilder().WithScheme(scheme).WithObjects(terminatingLQ).Build()
+		wm := newWM(k8sbridgev1alpha1.PartitionMapping{Partition: "p1", LocalQueue: "terminating-q"})
+
+		failure, err := (LocalQueueRule{}).Validate(ctx, c, wm)
+		if err != nil {
+			t.Fatalf("unexpected error: %v", err)
+		}
+		if failure == nil {
+			t.Fatal("expected ValidationFailure for terminating LocalQueue, got nil")
+		}
+		if failure.Reason != ReasonLocalQueueNotFound {
+			t.Errorf("expected reason %q, got %q", ReasonLocalQueueNotFound, failure.Reason)
+		}
+		expectedMsg := `LocalQueue "terminating-q" is being deleted (partition: "p1")`
+		if failure.Message != expectedMsg {
+			t.Errorf("expected message %q, got %q", expectedMsg, failure.Message)
+		}
+	})
+
+	t.Run("formats multiple missing and terminating queues deterministically in partitionsMapping order", func(t *testing.T) {
+		now := metav1.NewTime(time.Now())
+		terminatingQ1 := newLocalQueueMeta(testNamespace, "q1")
+		terminatingQ1.DeletionTimestamp = &now
+		terminatingQ1.Finalizers = []string{testFinalizer}
+
+		c := fake.NewClientBuilder().WithScheme(scheme).WithObjects(terminatingQ1).Build()
+		wm := newWM(
+			k8sbridgev1alpha1.PartitionMapping{Partition: "p3", LocalQueue: "q2"},
+			k8sbridgev1alpha1.PartitionMapping{Partition: "p1", LocalQueue: "q1"},
+			k8sbridgev1alpha1.PartitionMapping{Partition: "p2", LocalQueue: "q2"},
+		)
+
+		failure, err := (LocalQueueRule{}).Validate(ctx, c, wm)
+		if err != nil {
+			t.Fatalf("unexpected error: %v", err)
+		}
+		if failure == nil {
+			t.Fatal("expected ValidationFailure, got nil")
+		}
+		if failure.Reason != ReasonLocalQueueNotFound {
+			t.Errorf("expected reason %q, got %q", ReasonLocalQueueNotFound, failure.Reason)
+		}
+		expectedMsg := `LocalQueue "q2" not found (partitions: "p3", "p2"); LocalQueue "q1" is being deleted (partition: "p1")`
+		if failure.Message != expectedMsg {
+			t.Errorf("expected message %q, got %q", expectedMsg, failure.Message)
+		}
+	})
+
+	t.Run("guards empty localQueue name without issuing client Get", func(t *testing.T) {
+		getCalls := 0
+		c := fake.NewClientBuilder().WithScheme(scheme).WithInterceptorFuncs(interceptor.Funcs{
+			Get: func(ctx context.Context, cl client.WithWatch, key client.ObjectKey, obj client.Object, opts ...client.GetOption) error {
+				getCalls++
+				return cl.Get(ctx, key, obj, opts...)
+			},
+		}).Build()
+
+		wm := newWM(k8sbridgev1alpha1.PartitionMapping{Partition: "p1", LocalQueue: ""})
+		failure, err := (LocalQueueRule{}).Validate(ctx, c, wm)
+		if err != nil {
+			t.Fatalf("unexpected error: %v", err)
+		}
+		if failure == nil {
+			t.Fatal("expected ValidationFailure, got nil")
+		}
+		if failure.Reason != ReasonLocalQueueNotFound {
+			t.Errorf("expected reason %q, got %q", ReasonLocalQueueNotFound, failure.Reason)
+		}
+		expectedMsg := `LocalQueue "" not found (partition: "p1")`
+		if failure.Message != expectedMsg {
+			t.Errorf("expected message %q, got %q", expectedMsg, failure.Message)
+		}
+		if getCalls != 0 {
+			t.Errorf("expected 0 Get calls for empty localQueue name, got %d", getCalls)
+		}
+	})
+
+	t.Run("propagates transient client Get error without returning partial failure", func(t *testing.T) {
+		expectedErr := errors.New("apiserver timeout")
+		c := fake.NewClientBuilder().WithScheme(scheme).WithInterceptorFuncs(interceptor.Funcs{
+			Get: func(ctx context.Context, cl client.WithWatch, key client.ObjectKey, obj client.Object, opts ...client.GetOption) error {
+				if key.Name == "q2" {
+					return expectedErr
+				}
+				return cl.Get(ctx, key, obj, opts...)
+			},
+		}).Build()
+
+		wm := newWM(
+			k8sbridgev1alpha1.PartitionMapping{Partition: "p1", LocalQueue: "q1"},
+			k8sbridgev1alpha1.PartitionMapping{Partition: "p2", LocalQueue: "q2"},
+		)
+		failure, err := (LocalQueueRule{}).Validate(ctx, c, wm)
+		if !errors.Is(err, expectedErr) {
+			t.Fatalf("expected error %v, got %v", expectedErr, err)
+		}
+		if failure != nil {
+			t.Errorf("expected nil failure on client error, got %+v", failure)
+		}
+	})
+}
+
+func TestLocalQueueRule_Watch(t *testing.T) {
+	w := (LocalQueueRule{}).Watch()
+	if w == nil {
+		t.Fatal("expected non-nil RuleWatch")
+	}
+
+	metaObj, ok := w.Object.(*metav1.PartialObjectMetadata)
+	if !ok {
+		t.Fatalf("expected Watch Object to be *metav1.PartialObjectMetadata, got %T", w.Object)
+	}
+	if metaObj.GroupVersionKind() != refresolver.LocalQueueGVK {
+		t.Errorf("expected Watch Object GVK %v, got %v", refresolver.LocalQueueGVK, metaObj.GroupVersionKind())
+	}
+
+	if len(w.Opts) != 2 {
+		t.Fatalf("expected 2 Watch Opts, got %d", len(w.Opts))
+	}
+	if w.Opts[0] != builder.OnlyMetadata {
+		t.Errorf("expected Watch Opts[0] to be builder.OnlyMetadata, got %#v", w.Opts[0])
+	}
+	if _, ok := w.Opts[1].(builder.Predicates); !ok {
+		t.Errorf("expected Watch Opts[1] to be builder.Predicates, got %T", w.Opts[1])
+	}
+
+	wm := &k8sbridgev1alpha1.WorkloadMixing{
+		ObjectMeta: metav1.ObjectMeta{
+			Name:      testWMName,
+			Namespace: testNamespace,
+		},
+		Spec: k8sbridgev1alpha1.WorkloadMixingSpec{
+			PartitionsMapping: []k8sbridgev1alpha1.PartitionMapping{
+				{Partition: "p1", LocalQueue: "q1"},
+				{Partition: "p2", LocalQueue: ""},
+			},
+		},
+	}
+	emptyWM := &k8sbridgev1alpha1.WorkloadMixing{
+		ObjectMeta: metav1.ObjectMeta{
+			Name:      testWMName,
+			Namespace: testNamespace,
+		},
+	}
+
+	if !w.Matches(newLocalQueueMeta(testNamespace, "q1"), wm) {
+		t.Error("expected Matches to return true for matching namespace and referenced LocalQueue")
+	}
+	if w.Matches(newLocalQueueMeta(testNamespace, "unreferenced-q"), wm) {
+		t.Error("expected Matches to return false for unreferenced LocalQueue")
+	}
+	if w.Matches(newLocalQueueMeta(otherNamespace, "q1"), wm) {
+		t.Error("expected Matches to return false for LocalQueue in different namespace")
+	}
+	if w.Matches(newLocalQueueMeta(testNamespace, ""), wm) {
+		t.Error("expected Matches to return false for empty eventObj name even when wm has empty localQueue")
+	}
+	if w.Matches(newLocalQueueMeta(testNamespace, "q1"), emptyWM) {
+		t.Error("expected Matches to return false for empty partitionsMapping")
 	}
 }
 
