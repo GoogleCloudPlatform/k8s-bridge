@@ -3074,7 +3074,14 @@ func TestReconcile_WorkloadMixingAvailabilityGate(t *testing.T) {
 }
 
 func TestReconcile_UnownedJobSet_Skipped(t *testing.T) {
-	newOtherWMJobSet := func() *testJobSetBuilder {
+	const (
+		currentWMUID = types.UID("current-wm-uid")
+		staleWMUID   = types.UID("stale-wm-uid")
+		otherWMName  = "other-wm"
+		otherWMUID   = types.UID("other-wm-uid")
+	)
+
+	newJobSetForOwner := func(ownerName string, ownerUID types.UID) *testJobSetBuilder {
 		return newTestJobSet("slurm-job-" + reconJobIDStr).
 			withFinalizers(FinalizerJobSet).
 			withSlurmdReplicas(1).
@@ -3085,38 +3092,57 @@ func TestReconcile_UnownedJobSet_Skipped(t *testing.T) {
 			}).
 			withOwnerReference(metav1.OwnerReference{
 				Kind: KindWorkloadMixing,
-				Name: "other-wm",
-				UID:  types.UID("other-wm-uid"),
+				Name: ownerName,
+				UID:  ownerUID,
 			})
 	}
 
 	tests := []struct {
-		name       string
-		existingJS *jobsetv1alpha2.JobSet
-		job        *slurmclienttypes.V0044JobInfo
-		deleteWM   bool
+		name        string
+		existingJS  *jobsetv1alpha2.JobSet
+		job         *slurmclienttypes.V0044JobInfo
+		deleteWM    bool
+		slurmGetErr error
 	}{
 		{
-			name: "reconcileActiveJob skips unowned JobSet without mutating or falling through to reconcileNewJob",
-			existingJS: newOtherWMJobSet().
+			name: "reconcileActiveJob skips JobSet owned by another WorkloadMixing without mutating or falling through to reconcileNewJob",
+			existingJS: newJobSetForOwner(otherWMName, otherWMUID).
 				withCondition(string(jobsetv1alpha2.JobSetCompleted), metav1.ConditionTrue).
 				build(),
 			job: newReconTestJob().withAutoHold().build(),
 		},
 		{
-			name:       "releaseFinalizerForDeletingJobSet keeps finalizer on unowned deleting JobSet",
-			existingJS: newOtherWMJobSet().withDeletionTimestamp().build(),
+			name: "reconcileActiveJob skips non-deleting same-name JobSet with mismatched owner UID",
+			existingJS: newJobSetForOwner(reconWmName, staleWMUID).
+				withSuspend(false).
+				build(),
+			job: newReconTestJob().withAutoHold().build(),
+		},
+		{
+			name:       "releaseFinalizerForDeletingJobSet keeps finalizer on unowned deleting JobSet when WorkloadMixing is NotFound",
+			existingJS: newJobSetForOwner(otherWMName, otherWMUID).withDeletionTimestamp().build(),
 			deleteWM:   true,
+		},
+		{
+			name:        "releaseFinalizerForDeletingJobSet keeps finalizer on unowned deleting JobSet when Slurm job is NotFound",
+			existingJS:  newJobSetForOwner(otherWMName, otherWMUID).withDeletionTimestamp().build(),
+			slurmGetErr: errors.New("[Not Found, Invalid job id specified]"),
 		},
 	}
 
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {
-			opts := []reconcileEnvOpt{withExtraObjects(tc.existingJS)}
+			opts := []reconcileEnvOpt{
+				withWorkloadMixingModifier(func(wm *k8sbridgev1alpha1.WorkloadMixing) {
+					wm.UID = currentWMUID
+				}),
+				withExtraObjects(tc.existingJS),
+			}
 			if tc.job != nil {
 				opts = append(opts, withPendingSlurmJobs(tc.job))
 			}
 			env := newReconcileTestEnv(t, opts...)
+			env.mockSlurm.GetError = tc.slurmGetErr
 			if tc.deleteWM {
 				if err := env.baseClient.Delete(t.Context(), env.wm); err != nil {
 					t.Fatalf("Failed to delete WorkloadMixing: %v", err)
@@ -3144,6 +3170,67 @@ func TestReconcile_UnownedJobSet_Skipped(t *testing.T) {
 			if got := env.jobsSyncCount(metrics.StatusError, metrics.ReasonJobSetFailed); got != initFailed {
 				t.Errorf("Expected JobsSync(jobset_failed) delta 0, got %f", got-initFailed)
 			}
+		})
+	}
+}
+
+func TestReconcile_StaleOwnerUID_DeletingJobSet_ReleasesFinalizerWithoutSlurmCleanup(t *testing.T) {
+	const (
+		currentWMUID = types.UID("current-wm-uid")
+		staleWMUID   = types.UID("stale-wm-uid")
+	)
+
+	tests := []struct {
+		name        string
+		job         *slurmclienttypes.V0044JobInfo
+		slurmGetErr error
+	}{
+		{
+			name: "reconcileActiveJob releases finalizer without touching Slurm when active Slurm job exists",
+			job: newReconTestJob().
+				withJobState(slurmapi.V0044JobInfoJobStateRUNNING).
+				withHold(false).
+				withTranslatedJobMarkers().
+				build(),
+		},
+		{
+			name:        "releaseFinalizerForDeletingJobSet releases finalizer without deleting Slurm nodes when Slurm job is NotFound",
+			slurmGetErr: errors.New("[Not Found, Invalid job id specified]"),
+		},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			deletingJS := newTestJobSet("slurm-job-" + reconJobIDStr).
+				withFinalizers(FinalizerJobSet).
+				withSlurmdReplicas(1).
+				withDeletionTimestamp().
+				withOwnerReference(metav1.OwnerReference{
+					Kind: KindWorkloadMixing,
+					Name: reconWmName,
+					UID:  staleWMUID,
+				}).
+				build()
+
+			opts := []reconcileEnvOpt{
+				withWorkloadMixingModifier(func(wm *k8sbridgev1alpha1.WorkloadMixing) {
+					wm.UID = currentWMUID
+				}),
+				withExtraObjects(deletingJS),
+			}
+			if tc.job != nil {
+				opts = append(opts, withPendingSlurmJobs(tc.job))
+			}
+			env := newReconcileTestEnv(t, opts...)
+			env.mockSlurm.GetError = tc.slurmGetErr
+
+			res, err := env.reconcile()
+			if err != nil || res != (ctrl.Result{}) {
+				t.Fatalf("Reconcile() = (%v, %v), want (empty, nil)", res, err)
+			}
+
+			env.verifyJobSetNotFound()
+			env.verifyNoSlurmUpdates()
 		})
 	}
 }
