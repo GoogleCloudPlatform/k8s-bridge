@@ -19,11 +19,13 @@ package workloadmixing
 import (
 	"context"
 	"fmt"
+	"time"
 
 	. "github.com/onsi/ginkgo/v2"
 	. "github.com/onsi/gomega"
 	corev1 "k8s.io/api/core/v1"
 	"k8s.io/apimachinery/pkg/api/errors"
+	"k8s.io/apimachinery/pkg/api/meta"
 	"k8s.io/apimachinery/pkg/api/resource"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/types"
@@ -34,6 +36,7 @@ import (
 	"sigs.k8s.io/controller-runtime/pkg/client/fake"
 	"sigs.k8s.io/controller-runtime/pkg/client/interceptor"
 	ctrlconfig "sigs.k8s.io/controller-runtime/pkg/config"
+	metricsserver "sigs.k8s.io/controller-runtime/pkg/metrics/server"
 	"sigs.k8s.io/controller-runtime/pkg/reconcile"
 
 	k8sbridgev1alpha1 "github.com/GoogleCloudPlatform/k8s-bridge/api/v1alpha1"
@@ -941,6 +944,140 @@ var _ = Describe("WorkloadMixing Controller", func() {
 			// Clean up remaining metric series
 			metrics.DeleteWorkloadMixingMetrics(otherNamespace, wmMetrics1)
 			metrics.DeleteWorkloadMixingMetrics(resourceNamespace, wmMetrics2)
+		})
+	})
+
+	Context("When enforcing cross-WorkloadMixing partition uniqueness with a running manager", func() {
+		It("detects conflicts and automatically promotes newer WorkloadMixings on spec update and deletion", func() {
+			const (
+				conflictNS   = "partition-conflict-test"
+				partShared   = "shared"
+				partExtra    = "extra"
+				wmOlderName  = "wm-a"
+				wmSecondName = "wm-b"
+				wmThirdName  = "wm-c"
+				timeout      = 10 * time.Second
+				pollInterval = 50 * time.Millisecond
+			)
+
+			ns := &corev1.Namespace{ObjectMeta: metav1.ObjectMeta{Name: conflictNS}}
+			Expect(k8sClient.Create(ctx, ns)).To(Succeed())
+
+			controllerCR := &slinkyv1beta1.Controller{
+				ObjectMeta: metav1.ObjectMeta{
+					Name:      testSlurmClusterName,
+					Namespace: conflictNS,
+				},
+				Spec: slinkyv1beta1.ControllerSpec{
+					SlurmKeyRef: corev1.SecretKeySelector{
+						LocalObjectReference: corev1.LocalObjectReference{Name: testSlurmClusterName},
+						Key:                  keySlurm,
+					},
+					JwtKeyRef: &corev1.SecretKeySelector{
+						LocalObjectReference: corev1.LocalObjectReference{Name: testSlurmClusterName},
+						Key:                  keyJWT,
+					},
+				},
+			}
+			restapiCR := &slinkyv1beta1.RestApi{
+				ObjectMeta: metav1.ObjectMeta{
+					Name:      testSlurmClusterName + "-restapi",
+					Namespace: conflictNS,
+				},
+				Spec: slinkyv1beta1.RestApiSpec{
+					ControllerRef: corev1.LocalObjectReference{Name: testSlurmClusterName},
+				},
+			}
+			Expect(k8sClient.Create(ctx, controllerCR)).To(Succeed())
+			Expect(k8sClient.Create(ctx, restapiCR)).To(Succeed())
+
+			DeferCleanup(func() {
+				for _, name := range []string{wmOlderName, wmSecondName, wmThirdName} {
+					wm := &k8sbridgev1alpha1.WorkloadMixing{ObjectMeta: metav1.ObjectMeta{Name: name, Namespace: conflictNS}}
+					Expect(client.IgnoreNotFound(k8sClient.Delete(ctx, wm))).To(Succeed())
+					metrics.DeleteWorkloadMixingMetrics(conflictNS, name)
+				}
+				Expect(client.IgnoreNotFound(k8sClient.Delete(ctx, restapiCR))).To(Succeed())
+				Expect(client.IgnoreNotFound(k8sClient.Delete(ctx, controllerCR))).To(Succeed())
+			})
+
+			mgr, err := ctrl.NewManager(cfg, ctrl.Options{
+				Scheme:                 k8sClient.Scheme(),
+				Metrics:                metricsserver.Options{BindAddress: "0"},
+				HealthProbeBindAddress: "0",
+				Controller:             ctrlconfig.Controller{SkipNameValidation: ptr.To(true)},
+			})
+			Expect(err).NotTo(HaveOccurred())
+
+			reconciler := &WorkloadMixingReconciler{
+				Client: k8sClient,
+				Scheme: k8sClient.Scheme(),
+			}
+			Expect(reconciler.SetupWithManager(mgr)).To(Succeed())
+
+			mgrCtx, mgrCancel := context.WithCancel(ctx)
+			mgrDone := make(chan struct{})
+			go func() {
+				defer GinkgoRecover()
+				defer close(mgrDone)
+				Expect(mgr.Start(mgrCtx)).To(Succeed())
+			}()
+			DeferCleanup(func() {
+				mgrCancel()
+				Eventually(mgrDone, timeout).Should(BeClosed())
+			})
+			Expect(mgr.GetCache().WaitForCacheSync(mgrCtx)).To(BeTrue())
+
+			expectAvailableCondition := func(name string, status metav1.ConditionStatus, reason, message string) {
+				Eventually(func(g Gomega) {
+					wm := &k8sbridgev1alpha1.WorkloadMixing{}
+					g.Expect(k8sClient.Get(ctx, types.NamespacedName{Namespace: conflictNS, Name: name}, wm)).To(Succeed())
+					cond := meta.FindStatusCondition(wm.Status.Conditions, k8sbridgev1alpha1.ConditionTypeAvailable)
+					g.Expect(cond).NotTo(BeNil())
+					g.Expect(cond.ObservedGeneration).To(Equal(wm.Generation))
+					g.Expect(cond.Status).To(Equal(status))
+					g.Expect(cond.Reason).To(Equal(reason))
+					if message != "" {
+						g.Expect(cond.Message).To(Equal(message))
+					}
+				}, timeout, pollInterval).Should(Succeed())
+			}
+
+			newWM := func(name string, partitions ...string) *k8sbridgev1alpha1.WorkloadMixing {
+				mappings := make([]k8sbridgev1alpha1.PartitionMapping, 0, len(partitions))
+				for _, p := range partitions {
+					mappings = append(mappings, k8sbridgev1alpha1.PartitionMapping{Partition: p, LocalQueue: "q1"})
+				}
+				return &k8sbridgev1alpha1.WorkloadMixing{
+					ObjectMeta: metav1.ObjectMeta{Name: name, Namespace: conflictNS},
+					Spec: k8sbridgev1alpha1.WorkloadMixingSpec{
+						ControllerRef:     corev1.LocalObjectReference{Name: testSlurmClusterName},
+						PartitionsMapping: mappings,
+					},
+				}
+			}
+
+			wmOlder := newWM(wmOlderName, partShared, partExtra)
+			Expect(k8sClient.Create(ctx, wmOlder)).To(Succeed())
+			Expect(k8sClient.Create(ctx, newWM(wmSecondName, partShared))).To(Succeed())
+
+			expectAvailableCondition(wmOlderName, metav1.ConditionTrue, ReasonReconciled, "")
+			expectAvailableCondition(wmSecondName, metav1.ConditionFalse, rules.ReasonPartitionConflict,
+				`Partition "shared" is already claimed by WorkloadMixing "wm-a"`)
+
+			// Dropping the overlapping partition from wm-a must automatically promote wm-b via the sibling watch.
+			Expect(k8sClient.Get(ctx, types.NamespacedName{Namespace: conflictNS, Name: wmOlderName}, wmOlder)).To(Succeed())
+			wmOlder.Spec.PartitionsMapping = []k8sbridgev1alpha1.PartitionMapping{{Partition: partExtra, LocalQueue: "q1"}}
+			Expect(k8sClient.Update(ctx, wmOlder)).To(Succeed())
+			expectAvailableCondition(wmSecondName, metav1.ConditionTrue, ReasonReconciled, "")
+
+			// Creating wm-c on "extra" conflicts with wm-a; deleting wm-a must automatically promote wm-c.
+			Expect(k8sClient.Create(ctx, newWM(wmThirdName, partExtra))).To(Succeed())
+			expectAvailableCondition(wmThirdName, metav1.ConditionFalse, rules.ReasonPartitionConflict,
+				`Partition "extra" is already claimed by WorkloadMixing "wm-a"`)
+
+			Expect(k8sClient.Delete(ctx, wmOlder)).To(Succeed())
+			expectAvailableCondition(wmThirdName, metav1.ConditionTrue, ReasonReconciled, "")
 		})
 	})
 })

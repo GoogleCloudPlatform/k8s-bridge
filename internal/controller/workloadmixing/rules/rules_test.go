@@ -36,12 +36,34 @@ import (
 
 const (
 	testNamespace       = "slurm"
+	otherNamespace      = "other-ns"
 	testControllerName  = "slurm-ctrl"
 	otherControllerName = "other-ctrl"
 	testRestAPIName     = "slurm-restapi"
 	testWMName          = "wm-test"
 	testFinalizer       = "test-finalizer"
 )
+
+func newPartitionWM(namespace, name, controller string, createdAt time.Time, partitions ...string) *k8sbridgev1alpha1.WorkloadMixing {
+	mappings := make([]k8sbridgev1alpha1.PartitionMapping, 0, len(partitions))
+	for _, p := range partitions {
+		mappings = append(mappings, k8sbridgev1alpha1.PartitionMapping{
+			Partition:  p,
+			LocalQueue: "test-queue",
+		})
+	}
+	return &k8sbridgev1alpha1.WorkloadMixing{
+		ObjectMeta: metav1.ObjectMeta{
+			Name:              name,
+			Namespace:         namespace,
+			CreationTimestamp: metav1.NewTime(createdAt),
+		},
+		Spec: k8sbridgev1alpha1.WorkloadMixingSpec{
+			ControllerRef:     corev1.LocalObjectReference{Name: controller},
+			PartitionsMapping: mappings,
+		},
+	}
+}
 
 func newTestScheme(t *testing.T) *runtime.Scheme {
 	t.Helper()
@@ -60,14 +82,17 @@ func newTestScheme(t *testing.T) *runtime.Scheme {
 
 func TestGetRules(t *testing.T) {
 	defaultRules := GetRules()
-	if len(defaultRules) != 2 {
-		t.Fatalf("expected 2 default rules, got %d", len(defaultRules))
+	if len(defaultRules) != 3 {
+		t.Fatalf("expected 3 default rules, got %d", len(defaultRules))
 	}
 	if _, ok := defaultRules[0].(SlurmControllerRule); !ok {
 		t.Errorf("expected rule[0] to be SlurmControllerRule, got %T", defaultRules[0])
 	}
 	if _, ok := defaultRules[1].(SlurmRestAPIRule); !ok {
 		t.Errorf("expected rule[1] to be SlurmRestAPIRule, got %T", defaultRules[1])
+	}
+	if _, ok := defaultRules[2].(PartitionConflictRule); !ok {
+		t.Errorf("expected rule[2] to be PartitionConflictRule, got %T", defaultRules[2])
 	}
 	for i, r := range defaultRules {
 		if _, ok := r.(WatchableRule); !ok {
@@ -201,7 +226,7 @@ func TestSlurmControllerRule_Watch(t *testing.T) {
 		ObjectMeta: metav1.ObjectMeta{Name: otherControllerName, Namespace: testNamespace},
 	}
 	otherNamespaceCtrl := &slinkyv1beta1.Controller{
-		ObjectMeta: metav1.ObjectMeta{Name: testControllerName, Namespace: "other-ns"},
+		ObjectMeta: metav1.ObjectMeta{Name: testControllerName, Namespace: otherNamespace},
 	}
 
 	if !w.Matches(matchingCtrl, wm) {
@@ -360,7 +385,7 @@ func TestSlurmRestAPIRule_Watch(t *testing.T) {
 		Spec:       slinkyv1beta1.RestApiSpec{ControllerRef: corev1.LocalObjectReference{Name: otherControllerName}},
 	}
 	otherNamespaceRestAPI := &slinkyv1beta1.RestApi{
-		ObjectMeta: metav1.ObjectMeta{Namespace: "other-ns"},
+		ObjectMeta: metav1.ObjectMeta{Namespace: otherNamespace},
 		Spec:       slinkyv1beta1.RestApiSpec{ControllerRef: corev1.LocalObjectReference{Name: testControllerName}},
 	}
 	nonRestAPIObj := &corev1.Secret{}
@@ -379,6 +404,210 @@ func TestSlurmRestAPIRule_Watch(t *testing.T) {
 	}
 	if w.Matches(nonRestAPIObj, wm) {
 		t.Error("expected Matches to return false for non-RestApi object")
+	}
+}
+
+func TestPartitionConflictRule_Validate(t *testing.T) {
+	const (
+		partGPU = "gpu"
+		partCPU = "cpu"
+	)
+
+	ctx := context.Background()
+	scheme := newTestScheme(t)
+	t1 := time.Date(2026, time.January, 1, 10, 0, 0, 0, time.UTC)
+	t2 := t1.Add(time.Minute)
+	t3 := t2.Add(time.Minute)
+
+	t.Run("returns nil when controllerRef name is empty or partitionsMapping is empty", func(t *testing.T) {
+		olderEmptyCtrl := newPartitionWM(testNamespace, "wm-older", "", t1, partGPU)
+		newerEmptyCtrl := newPartitionWM(testNamespace, "wm-newer", "", t2, partGPU)
+		olderNormal := newPartitionWM(testNamespace, "wm-older-normal", testControllerName, t1, partGPU)
+		newerNoParts := newPartitionWM(testNamespace, "wm-no-parts", testControllerName, t2)
+
+		c := fake.NewClientBuilder().WithScheme(scheme).
+			WithObjects(olderEmptyCtrl, newerEmptyCtrl, olderNormal, newerNoParts).Build()
+
+		for _, wm := range []*k8sbridgev1alpha1.WorkloadMixing{newerEmptyCtrl, newerNoParts} {
+			failure, err := (PartitionConflictRule{}).Validate(ctx, c, wm)
+			if err != nil {
+				t.Fatalf("unexpected error for %s: %v", wm.Name, err)
+			}
+			if failure != nil {
+				t.Fatalf("expected nil ValidationFailure for %s, got %+v", wm.Name, failure)
+			}
+		}
+	})
+
+	t.Run("returns nil when only disjoint, other-namespace, other-controller, or deleting siblings exist", func(t *testing.T) {
+		now := metav1.NewTime(t2)
+		disjointWM := newPartitionWM(testNamespace, "wm-disjoint", testControllerName, t1, partCPU)
+		otherNsWM := newPartitionWM(otherNamespace, "wm-other-ns", testControllerName, t1, partGPU)
+		otherCtrlWM := newPartitionWM(testNamespace, "wm-other-ctrl", otherControllerName, t1, partGPU)
+		deletingWM := newPartitionWM(testNamespace, "wm-deleting", testControllerName, t1, partGPU)
+		deletingWM.DeletionTimestamp = &now
+		deletingWM.Finalizers = []string{testFinalizer}
+		targetWM := newPartitionWM(testNamespace, testWMName, testControllerName, t2, partGPU)
+
+		c := fake.NewClientBuilder().WithScheme(scheme).
+			WithObjects(disjointWM, otherNsWM, otherCtrlWM, deletingWM, targetWM).Build()
+
+		failure, err := (PartitionConflictRule{}).Validate(ctx, c, targetWM)
+		if err != nil {
+			t.Fatalf("unexpected error: %v", err)
+		}
+		if failure != nil {
+			t.Fatalf("expected nil ValidationFailure, got %+v", failure)
+		}
+	})
+
+	t.Run("older WorkloadMixing wins independent of Available status and newer fails with PartitionConflict", func(t *testing.T) {
+		older := newPartitionWM(testNamespace, "wm-older", testControllerName, t1, partGPU)
+		older.Status.Conditions = []metav1.Condition{{
+			Type:   k8sbridgev1alpha1.ConditionTypeAvailable,
+			Status: metav1.ConditionFalse,
+		}}
+		newer := newPartitionWM(testNamespace, "wm-newer", testControllerName, t2, partGPU)
+		newer.Status.Conditions = []metav1.Condition{{
+			Type:   k8sbridgev1alpha1.ConditionTypeAvailable,
+			Status: metav1.ConditionTrue,
+		}}
+		c := fake.NewClientBuilder().WithScheme(scheme).WithObjects(older, newer).Build()
+
+		failure, err := (PartitionConflictRule{}).Validate(ctx, c, older)
+		if err != nil {
+			t.Fatalf("unexpected error validating older WM: %v", err)
+		}
+		if failure != nil {
+			t.Fatalf("expected older WM to win, got %+v", failure)
+		}
+
+		failure, err = (PartitionConflictRule{}).Validate(ctx, c, newer)
+		if err != nil {
+			t.Fatalf("unexpected error validating newer WM: %v", err)
+		}
+		if failure == nil {
+			t.Fatal("expected ValidationFailure for newer WM, got nil")
+		}
+		if failure.Reason != ReasonPartitionConflict {
+			t.Errorf("expected reason %q, got %q", ReasonPartitionConflict, failure.Reason)
+		}
+		expectedMsg := `Partition "gpu" is already claimed by WorkloadMixing "wm-older"`
+		if failure.Message != expectedMsg {
+			t.Errorf("expected message %q, got %q", expectedMsg, failure.Message)
+		}
+	})
+
+	t.Run("breaks equal CreationTimestamp ties lexicographically by metadata.name", func(t *testing.T) {
+		alpha := newPartitionWM(testNamespace, "wm-alpha", testControllerName, t1, partGPU)
+		beta := newPartitionWM(testNamespace, "wm-beta", testControllerName, t1, partGPU)
+		c := fake.NewClientBuilder().WithScheme(scheme).WithObjects(beta, alpha).Build()
+
+		failure, err := (PartitionConflictRule{}).Validate(ctx, c, alpha)
+		if err != nil {
+			t.Fatalf("unexpected error validating alpha: %v", err)
+		}
+		if failure != nil {
+			t.Fatalf("expected lexicographically earlier WM to win, got %+v", failure)
+		}
+
+		failure, err = (PartitionConflictRule{}).Validate(ctx, c, beta)
+		if err != nil {
+			t.Fatalf("unexpected error validating beta: %v", err)
+		}
+		if failure == nil {
+			t.Fatal("expected ValidationFailure for lexicographically later WM, got nil")
+		}
+		if failure.Reason != ReasonPartitionConflict {
+			t.Errorf("expected reason %q, got %q", ReasonPartitionConflict, failure.Reason)
+		}
+		expectedMsg := `Partition "gpu" is already claimed by WorkloadMixing "wm-alpha"`
+		if failure.Message != expectedMsg {
+			t.Errorf("expected message %q, got %q", expectedMsg, failure.Message)
+		}
+	})
+
+	t.Run("orders multiple conflicts deterministically and cites highest-precedence owner per partition", func(t *testing.T) {
+		// Name the oldest WM "wm-z" so it sorts after "wm-a" in List results, ensuring precedence (not list order) picks it.
+		oldest := newPartitionWM(testNamespace, "wm-z", testControllerName, t1, partGPU)
+		middle := newPartitionWM(testNamespace, "wm-a", testControllerName, t2, partGPU, partCPU)
+		newest := newPartitionWM(testNamespace, "wm-m", testControllerName, t3, partGPU, partCPU)
+		c := fake.NewClientBuilder().WithScheme(scheme).WithObjects(middle, oldest, newest).Build()
+
+		failure, err := (PartitionConflictRule{}).Validate(ctx, c, newest)
+		if err != nil {
+			t.Fatalf("unexpected error: %v", err)
+		}
+		if failure == nil {
+			t.Fatal("expected ValidationFailure, got nil")
+		}
+		if failure.Reason != ReasonPartitionConflict {
+			t.Errorf("expected reason %q, got %q", ReasonPartitionConflict, failure.Reason)
+		}
+		expectedMsg := `Partition "cpu" is already claimed by WorkloadMixing "wm-a"; Partition "gpu" is already claimed by WorkloadMixing "wm-z"`
+		if failure.Message != expectedMsg {
+			t.Errorf("expected message %q, got %q", expectedMsg, failure.Message)
+		}
+	})
+
+	t.Run("propagates transient client List error", func(t *testing.T) {
+		expectedErr := errors.New("apiserver list timeout")
+		wm := newPartitionWM(testNamespace, testWMName, testControllerName, t1, partGPU)
+		c := fake.NewClientBuilder().WithScheme(scheme).WithInterceptorFuncs(interceptor.Funcs{
+			List: func(_ context.Context, _ client.WithWatch, _ client.ObjectList, _ ...client.ListOption) error {
+				return expectedErr
+			},
+		}).Build()
+
+		failure, err := (PartitionConflictRule{}).Validate(ctx, c, wm)
+		if !errors.Is(err, expectedErr) {
+			t.Fatalf("expected error %v, got %v", expectedErr, err)
+		}
+		if failure != nil {
+			t.Errorf("expected nil failure on client error, got %+v", failure)
+		}
+	})
+}
+
+func TestPartitionConflictRule_Watch(t *testing.T) {
+	w := (PartitionConflictRule{}).Watch()
+	if w == nil {
+		t.Fatal("expected non-nil RuleWatch")
+	}
+	if _, ok := w.Object.(*k8sbridgev1alpha1.WorkloadMixing); !ok {
+		t.Errorf("expected Watch Object to be *k8sbridgev1alpha1.WorkloadMixing, got %T", w.Object)
+	}
+	if len(w.Opts) == 0 {
+		t.Error("expected Watch Opts to configure a predicate")
+	}
+
+	wm := newPartitionWM(testNamespace, testWMName, testControllerName, time.Time{})
+	emptyCtrlWM := newPartitionWM(testNamespace, testWMName, "", time.Time{})
+
+	matchingSibling := newPartitionWM(testNamespace, "wm-sibling", testControllerName, time.Time{})
+	selfEvent := newPartitionWM(testNamespace, testWMName, testControllerName, time.Time{})
+	emptyRefEvent := newPartitionWM(testNamespace, "wm-empty-ref", "", time.Time{})
+	otherCtrlEvent := newPartitionWM(testNamespace, "wm-other-ctrl", otherControllerName, time.Time{})
+	otherNsEvent := newPartitionWM(otherNamespace, "wm-sibling", testControllerName, time.Time{})
+	nonWMObj := &corev1.Secret{}
+
+	if !w.Matches(matchingSibling, wm) {
+		t.Error("expected Matches to return true for sibling WorkloadMixing on same controller")
+	}
+	if w.Matches(selfEvent, wm) {
+		t.Error("expected Matches to return false for self")
+	}
+	if w.Matches(emptyRefEvent, emptyCtrlWM) {
+		t.Error("expected Matches to return false when controllerRef.name is empty")
+	}
+	if w.Matches(otherCtrlEvent, wm) {
+		t.Error("expected Matches to return false for different controllerRef.name")
+	}
+	if w.Matches(otherNsEvent, wm) {
+		t.Error("expected Matches to return false for different namespace")
+	}
+	if w.Matches(nonWMObj, wm) {
+		t.Error("expected Matches to return false for non-WorkloadMixing object")
 	}
 }
 
