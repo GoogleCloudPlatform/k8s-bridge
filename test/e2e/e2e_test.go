@@ -353,6 +353,12 @@ var _ = Describe("Manager", func() {
 				queueName = "deferred-e2e-queue"
 			)
 
+			By("ensuring no leftover deferred LocalQueue exists")
+			preCleanLQCmd := exec.Command("kubectl", "delete", "localqueue", queueName,
+				"-n", slurmNamespace, "--ignore-not-found", "--wait=true")
+			_, err := utils.Run(preCleanLQCmd)
+			Expect(err).NotTo(HaveOccurred())
+
 			By("applying WorkloadMixing referencing a missing LocalQueue")
 			projectDir, err := utils.GetProjectDir()
 			Expect(err).NotTo(HaveOccurred())
@@ -373,11 +379,15 @@ var _ = Describe("Manager", func() {
 			DeferCleanup(func() {
 				delWMCmd := exec.Command("kubectl", "delete", "workloadmixing", wmName,
 					"-n", slurmNamespace, "--ignore-not-found")
-				_, _ = utils.Run(delWMCmd)
+				if _, delErr := utils.Run(delWMCmd); delErr != nil {
+					utils.WarnError(delErr)
+				}
 
 				delLQCmd := exec.Command("kubectl", "delete", "localqueue", queueName,
 					"-n", slurmNamespace, "--ignore-not-found")
-				_, _ = utils.Run(delLQCmd)
+				if _, delErr := utils.Run(delLQCmd); delErr != nil {
+					utils.WarnError(delErr)
+				}
 			})
 
 			expectAvailableStatus := func(expected string) {

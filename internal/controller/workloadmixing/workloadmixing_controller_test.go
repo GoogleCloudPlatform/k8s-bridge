@@ -1282,7 +1282,8 @@ var _ = Describe("WorkloadMixing Controller", func() {
 				assertWMState(g, metav1.ConditionTrue, ReasonReconciled, "", 1.0)
 			}, timeout, pollInterval).Should(Succeed())
 
-			// Step 3: Update spec.stopPolicy and status.conditions -> WM stays Available=True.
+			// Step 3: Update spec.stopPolicy and status.conditions -> WM stays Available=True
+			// even when Reconcile runs directly against the updated cached metadata.
 			Expect(unstructured.SetNestedField(lq.Object, "Hold", "spec", "stopPolicy")).To(Succeed())
 			Expect(k8sClient.Update(ctx, lq)).To(Succeed())
 			Expect(unstructured.SetNestedSlice(lq.Object, []any{
@@ -1294,9 +1295,14 @@ var _ = Describe("WorkloadMixing Controller", func() {
 			}, "status", "conditions")).To(Succeed())
 			Expect(k8sClient.Status().Update(ctx, lq)).To(Succeed())
 
-			Consistently(func(g Gomega) {
-				assertWMState(g, metav1.ConditionTrue, ReasonReconciled, "", 1.0)
-			}, 2*time.Second, 100*time.Millisecond).Should(Succeed())
+			Eventually(func(g Gomega) {
+				cachedLQ := refresolver.NewLocalQueueMeta()
+				g.Expect(mgr.GetClient().Get(ctx, types.NamespacedName{Namespace: lifecycleNS, Name: missingQueue}, cachedLQ)).To(Succeed())
+				g.Expect(cachedLQ.ResourceVersion).To(Equal(lq.GetResourceVersion()))
+			}, timeout, pollInterval).Should(Succeed())
+			_, err = reconciler.Reconcile(ctx, reconcile.Request{NamespacedName: types.NamespacedName{Namespace: lifecycleNS, Name: wmName}})
+			Expect(err).NotTo(HaveOccurred())
+			assertWMState(Default, metav1.ConditionTrue, ReasonReconciled, "", 1.0)
 
 			// Step 4: Delete LocalQueue while held by finalizer -> DeletionTimestamp transition flips WM to Available=False.
 			Expect(k8sClient.Delete(ctx, lq)).To(Succeed())
@@ -1304,22 +1310,26 @@ var _ = Describe("WorkloadMixing Controller", func() {
 				assertWMState(g, metav1.ConditionFalse, rules.ReasonLocalQueueNotFound, "is being deleted", 0.0)
 			}, timeout, pollInterval).Should(Succeed())
 
-			// Step 5: Remove finalizer, wait for full deletion, then recreate LocalQueue -> WM returns to Available=True.
+			// Step 5: Remove finalizer -> DeleteEvent updates message to "not found"; recreating returns WM to Available=True.
 			fetchedLQ := newUnstructuredLocalQueue(lifecycleNS, missingQueue)
 			Expect(k8sClient.Get(ctx, types.NamespacedName{Namespace: lifecycleNS, Name: missingQueue}, fetchedLQ)).To(Succeed())
 			fetchedLQ.SetFinalizers(nil)
 			Expect(k8sClient.Update(ctx, fetchedLQ)).To(Succeed())
 
 			Eventually(func(g Gomega) {
-				checkLQ := newUnstructuredLocalQueue(lifecycleNS, missingQueue)
-				err := k8sClient.Get(ctx, types.NamespacedName{Namespace: lifecycleNS, Name: missingQueue}, checkLQ)
-				g.Expect(errors.IsNotFound(err)).To(BeTrue())
+				assertWMState(g, metav1.ConditionFalse, rules.ReasonLocalQueueNotFound, "not found", 0.0)
 			}, timeout, pollInterval).Should(Succeed())
 
 			recreatedLQ := newUnstructuredLocalQueue(lifecycleNS, missingQueue)
 			Expect(k8sClient.Create(ctx, recreatedLQ)).To(Succeed())
 			Eventually(func(g Gomega) {
 				assertWMState(g, metav1.ConditionTrue, ReasonReconciled, "", 1.0)
+			}, timeout, pollInterval).Should(Succeed())
+
+			// Step 6: Delete finalizer-free LocalQueue -> direct DeleteEvent flips WM to Available=False.
+			Expect(k8sClient.Delete(ctx, recreatedLQ)).To(Succeed())
+			Eventually(func(g Gomega) {
+				assertWMState(g, metav1.ConditionFalse, rules.ReasonLocalQueueNotFound, "not found", 0.0)
 			}, timeout, pollInterval).Should(Succeed())
 		})
 	})
