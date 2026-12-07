@@ -19,6 +19,7 @@ package workloadmixing
 import (
 	"context"
 	"strings"
+	"unicode/utf8"
 
 	corev1 "k8s.io/api/core/v1"
 	"k8s.io/apimachinery/pkg/api/meta"
@@ -177,8 +178,26 @@ func (r *WorkloadMixingReconciler) updateActiveWorkloadMixingsMetrics(ctx contex
 	metrics.SetActiveWorkloadMixings(count)
 }
 
-// ReasonReconciled indicates all WorkloadMixing validation rules succeeded.
-const ReasonReconciled = "Reconciled"
+const (
+	// ReasonReconciled indicates all WorkloadMixing validation rules succeeded.
+	ReasonReconciled = "Reconciled"
+	// maxConditionMessageLength matches the Kubernetes metav1.Condition.Message OpenAPI maxLength (32768).
+	maxConditionMessageLength = 32768
+	truncatedMessageSuffix    = "..."
+)
+
+// truncateConditionMessage shortens msg to at most maxConditionMessageLength bytes,
+// appending truncatedMessageSuffix without splitting a UTF-8 character.
+func truncateConditionMessage(msg string) string {
+	if len(msg) <= maxConditionMessageLength {
+		return msg
+	}
+	cut := maxConditionMessageLength - len(truncatedMessageSuffix)
+	for cut > 0 && !utf8.RuneStart(msg[cut]) {
+		cut--
+	}
+	return msg[:cut] + truncatedMessageSuffix
+}
 
 func (r *WorkloadMixingReconciler) evaluateAvailability(ctx context.Context, wm *k8sbridgev1alpha1.WorkloadMixing) (metav1.Condition, error) {
 	var firstReason string
@@ -203,7 +222,7 @@ func (r *WorkloadMixingReconciler) evaluateAvailability(ctx context.Context, wm 
 			Status:             metav1.ConditionFalse,
 			ObservedGeneration: wm.Generation,
 			Reason:             firstReason,
-			Message:            strings.Join(messages, "; "),
+			Message:            truncateConditionMessage(strings.Join(messages, "; ")),
 		}, nil
 	}
 
