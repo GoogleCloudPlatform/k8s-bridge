@@ -141,7 +141,7 @@ func TestSlurmClientReconciler_Reconcile_NewController(t *testing.T) {
 		t.Errorf("RequeueAfter = %v, want %v", res.RequeueAfter, expectedRequeue)
 	}
 
-	if status := testutil.ToFloat64(metrics.SlurmClientStatus.WithLabelValues(testCtrlName)); status != 1.0 {
+	if status := testutil.ToFloat64(metrics.SlurmClientStatus.WithLabelValues(testNamespace, testCtrlName)); status != 1.0 {
 		t.Errorf("Expected SlurmClientStatus 1.0, got %f", status)
 	}
 
@@ -210,7 +210,10 @@ func TestSlurmClientReconciler_Reconcile_DeleteController(t *testing.T) {
 		},
 	}
 
-	metrics.SetSlurmClientStatus(testCtrlName, true)
+	metrics.SetSlurmClientStatus(testNamespace, testCtrlName, true)
+	otherNs := "other-slurm"
+	metrics.SetSlurmClientStatus(otherNs, testCtrlName, true)
+	defer metrics.DeleteSlurmClientMetrics(otherNs, testCtrlName)
 
 	res, err := reconciler.Reconcile(context.Background(), reconcile.Request{NamespacedName: controllerKey})
 	if err != nil {
@@ -225,8 +228,11 @@ func TestSlurmClientReconciler_Reconcile_DeleteController(t *testing.T) {
 		t.Errorf("RequeueAfter = %v, want 0", res.RequeueAfter)
 	}
 
-	if count := testutil.CollectAndCount(metrics.SlurmClientStatus); count != 0 {
-		t.Errorf("Expected SlurmClientStatus series to be deleted, got %d series", count)
+	if metrics.SlurmClientStatus.DeleteLabelValues(testNamespace, testCtrlName) {
+		t.Errorf("Expected SlurmClientStatus series for %s/%s to be deleted", testNamespace, testCtrlName)
+	}
+	if status := testutil.ToFloat64(metrics.SlurmClientStatus.WithLabelValues(otherNs, testCtrlName)); status != 1.0 {
+		t.Errorf("Expected SlurmClientStatus for %s/%s to remain 1.0, got %f", otherNs, testCtrlName, status)
 	}
 }
 
@@ -558,7 +564,7 @@ func TestSlurmClientReconciler_Reconcile_MissingRestApi(t *testing.T) {
 		t.Errorf("RequeueAfter = %v, want 0", res.RequeueAfter)
 	}
 
-	if status := testutil.ToFloat64(metrics.SlurmClientStatus.WithLabelValues(testCtrlName)); status != 0.0 {
+	if status := testutil.ToFloat64(metrics.SlurmClientStatus.WithLabelValues(testNamespace, testCtrlName)); status != 0.0 {
 		t.Errorf("Expected SlurmClientStatus 0.0 when RestApi missing, got %f", status)
 	}
 }

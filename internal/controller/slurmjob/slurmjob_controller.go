@@ -675,7 +675,7 @@ func (r *SlurmJobReconciler) handleMissingJobSet(
 		return ReconciliationDone, ctrl.Result{}, err
 	}
 	if partition != "" {
-		metrics.RecordJobSync(metrics.StatusError, metrics.ReasonJobSetFailed, wm.Name, partition)
+		metrics.RecordJobSync(metrics.StatusError, metrics.ReasonJobSetFailed, wm.Namespace, wm.Name, partition)
 		r.updateActiveJobsMetric(ctx, wm, partition)
 	}
 	return ReconciliationDone, ctrl.Result{}, nil
@@ -726,9 +726,9 @@ func (r *SlurmJobReconciler) handleTerminalJobSet(
 	if partition != "" {
 		switch reason {
 		case ReasonJobSetCompleted:
-			metrics.RecordJobSync(metrics.StatusSuccess, metrics.ReasonJobSetCompleted, wm.Name, partition)
+			metrics.RecordJobSync(metrics.StatusSuccess, metrics.ReasonJobSetCompleted, wm.Namespace, wm.Name, partition)
 		case ReasonJobSetFailed:
-			metrics.RecordJobSync(metrics.StatusError, metrics.ReasonJobSetFailed, wm.Name, partition)
+			metrics.RecordJobSync(metrics.StatusError, metrics.ReasonJobSetFailed, wm.Namespace, wm.Name, partition)
 		}
 		r.updateActiveJobsMetric(ctx, wm, partition)
 	}
@@ -788,7 +788,7 @@ func (r *SlurmJobReconciler) reconcileNewJob(
 
 	logger.Info("New Slurm job appeared", "partition", partition, "jobName", ptr.Deref(jobInfo.Name, ""))
 
-	metrics.RecordJobDiscovered(wm.Name, partition)
+	metrics.RecordJobDiscovered(wm.Namespace, wm.Name, partition)
 
 	obj, done, err := r.translateSlurmJobToJobset(ctx, wm, slurmClient, jobInfo, jobID, partition)
 	if done || err != nil {
@@ -804,12 +804,12 @@ func (r *SlurmJobReconciler) reconcileNewJob(
 	}
 
 	if created {
-		metrics.RecordJobSync(metrics.StatusSuccess, metrics.ReasonJobSetCreated, wm.Name, partition)
+		metrics.RecordJobSync(metrics.StatusSuccess, metrics.ReasonJobSetCreated, wm.Namespace, wm.Name, partition)
 		r.updateActiveJobsMetric(ctx, wm, partition)
 	}
 
 	if err := r.releaseHold(ctx, slurmClient, jobInfo, obj); err != nil {
-		metrics.RecordJobSync(metrics.StatusError, metrics.ReasonSlurmUpdateError, wm.Name, partition)
+		metrics.RecordJobSync(metrics.StatusError, metrics.ReasonSlurmUpdateError, wm.Namespace, wm.Name, partition)
 		return ctrl.Result{}, err
 	}
 
@@ -835,7 +835,7 @@ func (r *SlurmJobReconciler) newJobCheckMultiPartition(ctx context.Context, wm *
 		}
 
 		if anyMapped {
-			metrics.RecordJobSync(metrics.StatusError, metrics.ReasonTranslationError, wm.Name, partition)
+			metrics.RecordJobSync(metrics.StatusError, metrics.ReasonTranslationError, wm.Namespace, wm.Name, partition)
 			logger.Info("Job requests multiple partitions and at least one is mapped, cancelling job", "partitions", partition)
 			if r.Recorder != nil {
 				r.Recorder.Eventf(wm, corev1.EventTypeWarning, "JobTranslationFailed", "Multi-partition jobs with multiple mapped partitions are not supported: %s", partition)
@@ -874,10 +874,10 @@ func (r *SlurmJobReconciler) translateSlurmJobToJobset(ctx context.Context, wm *
 	start := time.Now()
 	obj, err := translator.Translate(jobInfo, &wm.Spec, controllerCR)
 	duration := time.Since(start)
-	metrics.RecordJobTranslationDuration(wm.Name, partition, duration)
+	metrics.RecordJobTranslationDuration(wm.Namespace, wm.Name, partition, duration)
 
 	if err != nil {
-		metrics.RecordJobSync(metrics.StatusError, metrics.ReasonTranslationError, wm.Name, partition)
+		metrics.RecordJobSync(metrics.StatusError, metrics.ReasonTranslationError, wm.Namespace, wm.Name, partition)
 		logger.Error(err, "Failed to translate Slurm job, cancelling job", "partition", partition)
 		if r.Recorder != nil {
 			r.Recorder.Eventf(wm, corev1.EventTypeWarning, "JobTranslationFailed", "Failed to translate Slurm job %s: %v", jobID, err)
@@ -966,7 +966,7 @@ func (r *SlurmJobReconciler) handleJobSetAdmissionRejection(
 	logger := log.FromContext(ctx)
 	msg := admissionRejectionMessage(createErr)
 
-	metrics.RecordJobSync(metrics.StatusError, metrics.ReasonJobSetAdmissionRejected, wm.Name, partition)
+	metrics.RecordJobSync(metrics.StatusError, metrics.ReasonJobSetAdmissionRejected, wm.Namespace, wm.Name, partition)
 	logger.Error(createErr, "JobSet creation was rejected, cancelling Slurm job", "partition", partition)
 	if r.Recorder != nil {
 		r.Recorder.Eventf(wm, corev1.EventTypeWarning, "JobSetAdmissionRejected", "JobSet for Slurm job %s was rejected: %s", jobID, msg)
@@ -1192,5 +1192,5 @@ func (r *SlurmJobReconciler) updateActiveJobsMetric(ctx context.Context, wm *k8s
 		log.FromContext(ctx).Error(err, "Failed to count active JobSets for metric", "partition", partition)
 		return
 	}
-	metrics.SetActiveJobs(wm.Name, partition, count)
+	metrics.SetActiveJobs(wm.Namespace, wm.Name, partition, count)
 }
