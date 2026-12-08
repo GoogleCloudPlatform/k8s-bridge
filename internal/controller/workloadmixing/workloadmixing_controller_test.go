@@ -19,7 +19,9 @@ package workloadmixing
 import (
 	"context"
 	"fmt"
+	"strings"
 	"time"
+	"unicode/utf8"
 
 	. "github.com/onsi/ginkgo/v2"
 	. "github.com/onsi/gomega"
@@ -514,6 +516,38 @@ var _ = Describe("WorkloadMixing Controller", func() {
 					Expect(reconciled.Status.Conditions[0].Status).To(Equal(metav1.ConditionFalse))
 					Expect(reconciled.Status.Conditions[0].Reason).To(Equal("FirstRuleFailed"))
 					Expect(reconciled.Status.Conditions[0].Message).To(Equal("first failure; second failure"))
+					expectWorkloadMixingAvailableGauge(resourceNamespace, resourceName, 0.0)
+				},
+			}),
+			Entry("reconciliation truncates aggregated rule messages exceeding maxConditionMessageLength on a valid UTF-8 boundary", testCase{
+				setup:       createCR,
+				teardown:    deleteCR,
+				getRecorder: func() record.EventRecorder { return record.NewFakeRecorder(10) },
+				rules: []rules.ValidationRule{
+					staticRule{failure: &rules.ValidationFailure{
+						Reason:  "FirstRuleFailed",
+						Message: strings.Repeat("a", maxConditionMessageLength-10),
+					}},
+					staticRule{failure: &rules.ValidationFailure{
+						Reason:  "SecondRuleFailed",
+						Message: strings.Repeat("ż", 50),
+					}},
+				},
+				req:            reconcile.Request{NamespacedName: typeNamespacedName},
+				expectErr:      false,
+				expectedResult: reconcile.Result{},
+				validate: func(ctx context.Context, rec record.EventRecorder) {
+					reconciled := &k8sbridgev1alpha1.WorkloadMixing{}
+					Expect(k8sClient.Get(ctx, typeNamespacedName, reconciled)).To(Succeed())
+					Expect(reconciled.Status.Conditions).To(HaveLen(1))
+					msg := reconciled.Status.Conditions[0].Message
+					Expect(reconciled.Status.Conditions[0].Status).To(Equal(metav1.ConditionFalse))
+					Expect(reconciled.Status.Conditions[0].Reason).To(Equal("FirstRuleFailed"))
+					// Byte 32765 (maxConditionMessageLength - len("...")) lands on the second byte of the 3rd "ż",
+					// so truncation backs up 1 byte to keep the first two "ż" runes intact (32767 bytes total).
+					Expect(msg).To(HaveLen(maxConditionMessageLength - 1))
+					Expect(msg).To(HaveSuffix("; żż" + truncatedMessageSuffix))
+					Expect(utf8.ValidString(msg)).To(BeTrue())
 					expectWorkloadMixingAvailableGauge(resourceNamespace, resourceName, 0.0)
 				},
 			}),
