@@ -135,7 +135,7 @@ func (p *SlurmPoller) Poll(ctx context.Context) error {
 		cli := p.ClientMap.Get(controllerKey)
 		if cli == nil {
 			logger.V(1).Info("Slurm client not ready yet, skipping controller", "slurmController", controllerKey)
-			metrics.SetSlurmClientStatus(controllerKey.Name, false)
+			metrics.SetSlurmClientStatus(controllerKey.Namespace, controllerKey.Name, false)
 			continue
 		}
 
@@ -146,19 +146,19 @@ func (p *SlurmPoller) Poll(ctx context.Context) error {
 		duration := time.Since(start)
 		cancel()
 
-		metrics.RecordPollerDuration(controllerKey.Name, duration)
+		metrics.RecordPollerDuration(controllerKey.Namespace, controllerKey.Name, duration)
 
 		if err != nil {
 			if ctx.Err() != nil {
 				return ctx.Err()
 			}
-			metrics.RecordPollerError(controllerKey.Name)
-			metrics.SetSlurmClientStatus(controllerKey.Name, false)
+			metrics.RecordPollerError(controllerKey.Namespace, controllerKey.Name)
+			metrics.SetSlurmClientStatus(controllerKey.Namespace, controllerKey.Name, false)
 			logger.Error(err, "Failed to list jobs for controller", "slurmController", controllerKey)
 			continue
 		}
 
-		metrics.SetSlurmClientStatus(controllerKey.Name, true)
+		metrics.SetSlurmClientStatus(controllerKey.Namespace, controllerKey.Name, true)
 
 		// Index Slurm batch jobs by Job ID once per controller poll cycle
 		jobsByID := make(map[string]*slurmclienttypes.V0044JobInfo, len(jobList.Items))
@@ -221,7 +221,7 @@ func (p *SlurmPoller) reconcileWorkloadsForWM(
 		case <-ctx.Done():
 			return ctx.Err()
 		default:
-			metrics.RecordDroppedEvent(wm.Name)
+			metrics.RecordDroppedEvent(wm.Namespace, wm.Name)
 			logger.Info("Teardown event channel is full, dropping event", "jobID", event.JobID, "workloadMixing", event.WorkloadMixing)
 		}
 	}
@@ -379,7 +379,7 @@ func (p *SlurmPoller) auditOrphanedJobSets(
 		case <-ctx.Done():
 			return ctx.Err()
 		default:
-			metrics.RecordDroppedEvent(wm.Name)
+			metrics.RecordDroppedEvent(wm.Namespace, wm.Name)
 			logger.Info("Teardown event channel is full, dropped orphan event",
 				"jobID", cand.event.JobID, "workloadMixing", cand.event.WorkloadMixing)
 		}
@@ -443,7 +443,8 @@ func shouldEmitAdmissionEvent(
 	existingJS *jobsetv1alpha2.JobSet,
 ) bool {
 	status := activeJobStatus(job, existingJS)
-	if status == StatusNewJob {
+	switch status {
+	case StatusNewJob:
 		if !wmAvailable {
 			return false
 		}
@@ -451,8 +452,13 @@ func shouldEmitAdmissionEvent(
 			return true
 		}
 		return !isJobExplicitlyHeld(job)
+	case StatusJobSetMissing:
+		return wmAvailable
+	case StatusNoAction:
+		return false
+	default:
+		return true
 	}
-	return status != StatusNoAction
 }
 
 func (p *SlurmPoller) processPendingJobsForWM(
@@ -470,9 +476,7 @@ func (p *SlurmPoller) processPendingJobsForWM(
 
 	jobSetsByName := make(map[string]*jobsetv1alpha2.JobSet, len(jobSets))
 	for i := range jobSets {
-		if isJobSetOwnedByWM(&jobSets[i], wm) {
-			jobSetsByName[jobSets[i].Name] = &jobSets[i]
-		}
+		jobSetsByName[jobSets[i].Name] = &jobSets[i]
 	}
 
 	for i := range jobList.Items {
@@ -494,6 +498,9 @@ func (p *SlurmPoller) processPendingJobsForWM(
 				jobIDStr := strconv.Itoa(int(jobID))
 				jobSetName := jobSetNameForJobID(jobIDStr)
 				existingJS := jobSetsByName[jobSetName]
+				if existingJS != nil && !isJobSetOwnedByWM(existingJS, wm) {
+					continue
+				}
 				if !shouldEmitAdmissionEvent(wm.IsAvailable(), job, existingJS) {
 					continue
 				}
@@ -519,7 +526,7 @@ func (p *SlurmPoller) processPendingJobsForWM(
 				case <-ctx.Done():
 					return ctx.Err()
 				default:
-					metrics.RecordDroppedEvent(wm.Name)
+					metrics.RecordDroppedEvent(wm.Namespace, wm.Name)
 					logger.Info("Admission event channel is full, dropping event", "jobID", event.JobID, "workloadMixing", event.WorkloadMixing)
 				}
 			}

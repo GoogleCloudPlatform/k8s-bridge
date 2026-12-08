@@ -167,7 +167,7 @@ func testPollSingleWorkloadMixing(t *testing.T, scheme *runtime.Scheme) {
 		}
 	}
 
-	if status := testutil.ToFloat64(metrics.SlurmClientStatus.WithLabelValues(testControllerName)); status != 1.0 {
+	if status := testutil.ToFloat64(metrics.SlurmClientStatus.WithLabelValues(testNamespace, testControllerName)); status != 1.0 {
 		t.Errorf("Expected SlurmClientStatus 1.0, got %f", status)
 	}
 }
@@ -212,10 +212,10 @@ func testPollMultipleWorkloadMixing(t *testing.T, scheme *runtime.Scheme) {
 		t.Errorf("Expected JobID 111, got %s", receivedEvents[0].JobID)
 	}
 
-	if status := testutil.ToFloat64(metrics.SlurmClientStatus.WithLabelValues("controller-1")); status != 1.0 {
+	if status := testutil.ToFloat64(metrics.SlurmClientStatus.WithLabelValues(testNamespace, "controller-1")); status != 1.0 {
 		t.Errorf("Expected SlurmClientStatus 1.0 for controller-1, got %f", status)
 	}
-	if status := testutil.ToFloat64(metrics.SlurmClientStatus.WithLabelValues("controller-2")); status != 0.0 {
+	if status := testutil.ToFloat64(metrics.SlurmClientStatus.WithLabelValues(testNamespace, "controller-2")); status != 0.0 {
 		t.Errorf("Expected SlurmClientStatus 0.0 for controller-2, got %f", status)
 	}
 }
@@ -235,16 +235,16 @@ func testPollSlurmQueryFailure(t *testing.T, scheme *runtime.Scheme) {
 		PollInterval:    10 * time.Second,
 	}
 
-	initialErrors := testutil.ToFloat64(metrics.SlurmPollerErrors.WithLabelValues(testControllerName))
+	initialErrors := testutil.ToFloat64(metrics.SlurmPollerErrors.WithLabelValues(testNamespace, testControllerName))
 	err := poller.Poll(context.Background())
 	if err != nil {
 		t.Fatalf("Expected nil error (Poll should continue on error), got %v", err)
 	}
-	newErrors := testutil.ToFloat64(metrics.SlurmPollerErrors.WithLabelValues(testControllerName))
+	newErrors := testutil.ToFloat64(metrics.SlurmPollerErrors.WithLabelValues(testNamespace, testControllerName))
 	if newErrors != initialErrors+1 {
 		t.Errorf("Expected SlurmPollerErrors to increment by 1 (got %f, was %f)", newErrors, initialErrors)
 	}
-	if status := testutil.ToFloat64(metrics.SlurmClientStatus.WithLabelValues(testControllerName)); status != 0.0 {
+	if status := testutil.ToFloat64(metrics.SlurmClientStatus.WithLabelValues(testNamespace, testControllerName)); status != 0.0 {
 		t.Errorf("Expected SlurmClientStatus 0.0 on error, got %f", status)
 	}
 }
@@ -262,7 +262,7 @@ func testPollChannelFull(t *testing.T, scheme *runtime.Scheme) {
 	mockSlurm.SetPendingJobs(testPartitionName, testJobs)
 	cMap.Add(context.Background(), types.NamespacedName{Namespace: testNamespace, Name: testControllerName}, mockSlurm)
 
-	initialDropped := testutil.ToFloat64(metrics.DroppedEvents.WithLabelValues(testWMName))
+	initialDropped := testutil.ToFloat64(metrics.DroppedEvents.WithLabelValues(testNamespace, testWMName))
 
 	// Channel capacity is 1, but we have 2 jobs
 	eventsChan := make(chan slurmtypes.SlurmJobAdmissionEvent, 1)
@@ -302,7 +302,7 @@ func testPollChannelFull(t *testing.T, scheme *runtime.Scheme) {
 		t.Errorf("Expected first job ID 123, got %s", receivedEvents[0].JobID)
 	}
 
-	newDropped := testutil.ToFloat64(metrics.DroppedEvents.WithLabelValues(testWMName))
+	newDropped := testutil.ToFloat64(metrics.DroppedEvents.WithLabelValues(testNamespace, testWMName))
 	if newDropped != initialDropped+1 {
 		t.Errorf("Expected DroppedEvents to increment by 1 (got %f, was %f)", newDropped, initialDropped)
 	}
@@ -539,7 +539,7 @@ func TestSlurmPoller_Metrics(t *testing.T) {
 		t.Fatalf("Poll failed: %v", err)
 	}
 
-	if status := testutil.ToFloat64(metrics.SlurmClientStatus.WithLabelValues(testMetricsCtrlName)); status != 1.0 {
+	if status := testutil.ToFloat64(metrics.SlurmClientStatus.WithLabelValues(testNamespace, testMetricsCtrlName)); status != 1.0 {
 		t.Errorf("Expected SlurmClientStatus 1.0, got %f", status)
 	}
 
@@ -549,13 +549,13 @@ func TestSlurmPoller_Metrics(t *testing.T) {
 
 	// 2. Controller failure (replace client with errorClient)
 	cMap.Add(context.Background(), types.NamespacedName{Namespace: testNamespace, Name: testMetricsCtrlName}, &errorClient{})
-	initialErrors := testutil.ToFloat64(metrics.SlurmPollerErrors.WithLabelValues(testMetricsCtrlName))
+	initialErrors := testutil.ToFloat64(metrics.SlurmPollerErrors.WithLabelValues(testNamespace, testMetricsCtrlName))
 	_ = poller.Poll(context.Background())
 
-	if status := testutil.ToFloat64(metrics.SlurmClientStatus.WithLabelValues(testMetricsCtrlName)); status != 0.0 {
+	if status := testutil.ToFloat64(metrics.SlurmClientStatus.WithLabelValues(testNamespace, testMetricsCtrlName)); status != 0.0 {
 		t.Errorf("Expected SlurmClientStatus 0.0 after error, got %f", status)
 	}
-	if newErrors := testutil.ToFloat64(metrics.SlurmPollerErrors.WithLabelValues(testMetricsCtrlName)); newErrors != initialErrors+1 {
+	if newErrors := testutil.ToFloat64(metrics.SlurmPollerErrors.WithLabelValues(testNamespace, testMetricsCtrlName)); newErrors != initialErrors+1 {
 		t.Errorf("Expected SlurmPollerErrors to increment by 1, got %f", newErrors)
 	}
 
@@ -563,7 +563,7 @@ func TestSlurmPoller_Metrics(t *testing.T) {
 	cMap.Add(context.Background(), types.NamespacedName{Namespace: testNamespace, Name: testMetricsCtrlName}, mockSlurm)
 	_ = poller.Poll(context.Background())
 
-	if status := testutil.ToFloat64(metrics.SlurmClientStatus.WithLabelValues(testMetricsCtrlName)); status != 1.0 {
+	if status := testutil.ToFloat64(metrics.SlurmClientStatus.WithLabelValues(testNamespace, testMetricsCtrlName)); status != 1.0 {
 		t.Errorf("Expected SlurmClientStatus 1.0 after recovery, got %f", status)
 	}
 }
@@ -1544,13 +1544,33 @@ func TestShouldEmitAdmissionEvent(t *testing.T) {
 			want:       true,
 		},
 		{
-			name:        "Emits StatusJobSetMissing for unheld job without JobSet even when WorkloadMixing is unavailable",
+			name:        "Skips StatusJobSetMissing for unheld Slurm job without JobSet when WorkloadMixing is unavailable",
 			wmAvailable: false,
 			job: newPendingJobBuilder().
 				withHold(false).
 				withStateReason("Resources").
 				build(),
 			existingJS: nil,
+			want:       false,
+		},
+		{
+			name:        "Emits StatusJobSetMissing for unheld Slurm job without JobSet when WorkloadMixing is available",
+			wmAvailable: true,
+			job: newPendingJobBuilder().
+				withHold(false).
+				withStateReason("Resources").
+				build(),
+			existingJS: nil,
+			want:       true,
+		},
+		{
+			name:        "Emits StatusJobSetDeleting for owned deleting JobSet even when WorkloadMixing is unavailable",
+			wmAvailable: false,
+			job: newPendingJobBuilder().
+				withHold(false).
+				withStateReason("Resources").
+				build(),
+			existingJS: newTestJobSet(jobSetName).withDeletionTimestamp().build(),
 			want:       true,
 		},
 	}
@@ -1580,7 +1600,7 @@ func TestPoll_FilterRedundantAdmissionEvents(t *testing.T) {
 			withJobState(slurmapi.V0044JobInfoJobStatePENDING)
 	}
 
-	newOwnedJobSetBuilder := func(ownerUID types.UID) *testJobSetBuilder {
+	newOwnedJobSetBuilder := func(ownerName string, ownerUID types.UID) *testJobSetBuilder {
 		return newTestJobSet(jobSetName).
 			withNamespace(testNamespace).
 			withLabels(map[string]string{
@@ -1590,7 +1610,7 @@ func TestPoll_FilterRedundantAdmissionEvents(t *testing.T) {
 			withOwnerReference(metav1.OwnerReference{
 				APIVersion: k8sbridgev1alpha1.GroupVersion.String(),
 				Kind:       KindWorkloadMixing,
-				Name:       testWMName,
+				Name:       ownerName,
 				UID:        ownerUID,
 			})
 	}
@@ -1607,18 +1627,27 @@ func TestPoll_FilterRedundantAdmissionEvents(t *testing.T) {
 				withHold(false).
 				withStateReason("Resources").
 				build(),
-			existingJS: newOwnedJobSetBuilder(testWMUID).withSuspend(false).build(),
+			existingJS: newOwnedJobSetBuilder(testWMName, testWMUID).withSuspend(false).build(),
 			wantEmit:   false,
 		},
 		{
-			name: "Emits when PENDING job has existing JobSet with mismatched owner UID (not owned by WM)",
+			name: "Skips when PENDING Slurm job has existing JobSet with mismatched owner UID (not owned by WM)",
 			job: *newPendingJobBuilder().
 				withHold(true).
 				withStateReason(ReasonJobHeldUser).
 				withComment(AutoHoldMarker).
 				build(),
-			existingJS: newOwnedJobSetBuilder("stale-wm-uid").withSuspend(true).build(),
-			wantEmit:   true,
+			existingJS: newOwnedJobSetBuilder(testWMName, "stale-wm-uid").withSuspend(true).build(),
+			wantEmit:   false,
+		},
+		{
+			name: "Skips when PENDING unheld Slurm job has existing JobSet owned by another WorkloadMixing",
+			job: *newPendingJobBuilder().
+				withHold(false).
+				withStateReason("Resources").
+				build(),
+			existingJS: newOwnedJobSetBuilder("other-wm", "other-wm-uid").withSuspend(false).build(),
+			wantEmit:   false,
 		},
 	}
 

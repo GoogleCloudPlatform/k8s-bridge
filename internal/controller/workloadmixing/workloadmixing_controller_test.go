@@ -19,11 +19,15 @@ package workloadmixing
 import (
 	"context"
 	"fmt"
+	"strings"
+	"time"
+	"unicode/utf8"
 
 	. "github.com/onsi/ginkgo/v2"
 	. "github.com/onsi/gomega"
 	corev1 "k8s.io/api/core/v1"
 	"k8s.io/apimachinery/pkg/api/errors"
+	"k8s.io/apimachinery/pkg/api/meta"
 	"k8s.io/apimachinery/pkg/api/resource"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/types"
@@ -34,6 +38,7 @@ import (
 	"sigs.k8s.io/controller-runtime/pkg/client/fake"
 	"sigs.k8s.io/controller-runtime/pkg/client/interceptor"
 	ctrlconfig "sigs.k8s.io/controller-runtime/pkg/config"
+	metricsserver "sigs.k8s.io/controller-runtime/pkg/metrics/server"
 	"sigs.k8s.io/controller-runtime/pkg/reconcile"
 
 	k8sbridgev1alpha1 "github.com/GoogleCloudPlatform/k8s-bridge/api/v1alpha1"
@@ -514,6 +519,38 @@ var _ = Describe("WorkloadMixing Controller", func() {
 					expectWorkloadMixingAvailableGauge(resourceNamespace, resourceName, 0.0)
 				},
 			}),
+			Entry("reconciliation truncates aggregated rule messages exceeding maxConditionMessageLength on a valid UTF-8 boundary", testCase{
+				setup:       createCR,
+				teardown:    deleteCR,
+				getRecorder: func() record.EventRecorder { return record.NewFakeRecorder(10) },
+				rules: []rules.ValidationRule{
+					staticRule{failure: &rules.ValidationFailure{
+						Reason:  "FirstRuleFailed",
+						Message: strings.Repeat("a", maxConditionMessageLength-10),
+					}},
+					staticRule{failure: &rules.ValidationFailure{
+						Reason:  "SecondRuleFailed",
+						Message: strings.Repeat("ż", 50),
+					}},
+				},
+				req:            reconcile.Request{NamespacedName: typeNamespacedName},
+				expectErr:      false,
+				expectedResult: reconcile.Result{},
+				validate: func(ctx context.Context, rec record.EventRecorder) {
+					reconciled := &k8sbridgev1alpha1.WorkloadMixing{}
+					Expect(k8sClient.Get(ctx, typeNamespacedName, reconciled)).To(Succeed())
+					Expect(reconciled.Status.Conditions).To(HaveLen(1))
+					msg := reconciled.Status.Conditions[0].Message
+					Expect(reconciled.Status.Conditions[0].Status).To(Equal(metav1.ConditionFalse))
+					Expect(reconciled.Status.Conditions[0].Reason).To(Equal("FirstRuleFailed"))
+					// Byte 32765 (maxConditionMessageLength - len("...")) lands on the second byte of the 3rd "ż",
+					// so truncation backs up 1 byte to keep the first two "ż" runes intact (32767 bytes total).
+					Expect(msg).To(HaveLen(maxConditionMessageLength - 1))
+					Expect(msg).To(HaveSuffix("; żż" + truncatedMessageSuffix))
+					Expect(utf8.ValidString(msg)).To(BeTrue())
+					expectWorkloadMixingAvailableGauge(resourceNamespace, resourceName, 0.0)
+				},
+			}),
 			Entry("reconciliation returns error without mutating existing Available=True status when a ValidationRule returns a runtime error", testCase{
 				setup: func(ctx context.Context) {
 					createCR(ctx)
@@ -909,21 +946,22 @@ var _ = Describe("WorkloadMixing Controller", func() {
 			Expect(err).NotTo(HaveOccurred())
 
 			expectWorkloadMixingAvailableGauge(resourceNamespace, wmMetrics1, 0.0)
-			Expect(testutil.ToFloat64(metrics.TrackedPartitions.WithLabelValues(wmMetrics1))).To(Equal(2.0))
+			Expect(testutil.ToFloat64(metrics.TrackedPartitions.WithLabelValues(resourceNamespace, wmMetrics1))).To(Equal(2.0))
 			Expect(testutil.ToFloat64(metrics.ActiveWorkloadMixings)).To(Equal(3.0))
-			Expect(testutil.ToFloat64(metrics.ActiveJobs.WithLabelValues(wmMetrics1, "p1"))).To(Equal(1.0))
-			Expect(testutil.ToFloat64(metrics.ActiveJobs.WithLabelValues(wmMetrics1, "p2"))).To(Equal(0.0))
+			Expect(testutil.ToFloat64(metrics.ActiveJobs.WithLabelValues(resourceNamespace, wmMetrics1, "p1"))).To(Equal(1.0))
+			Expect(testutil.ToFloat64(metrics.ActiveJobs.WithLabelValues(resourceNamespace, wmMetrics1, "p2"))).To(Equal(0.0))
 
 			// Reconcile same-named wm1 in otherNamespace (Controller + RestApi present -> Available=True -> 1.0)
 			_, err = r.Reconcile(ctx, reconcile.Request{NamespacedName: types.NamespacedName{Namespace: otherNamespace, Name: wmMetrics1}})
 			Expect(err).NotTo(HaveOccurred())
 			expectWorkloadMixingAvailableGauge(otherNamespace, wmMetrics1, 1.0)
+			Expect(testutil.ToFloat64(metrics.TrackedPartitions.WithLabelValues(otherNamespace, wmMetrics1))).To(Equal(1.0))
 
 			// Reconcile wm2
 			_, err = r.Reconcile(ctx, reconcile.Request{NamespacedName: types.NamespacedName{Namespace: resourceNamespace, Name: wmMetrics2}})
 			Expect(err).NotTo(HaveOccurred())
 
-			Expect(testutil.ToFloat64(metrics.TrackedPartitions.WithLabelValues(wmMetrics2))).To(Equal(1.0))
+			Expect(testutil.ToFloat64(metrics.TrackedPartitions.WithLabelValues(resourceNamespace, wmMetrics2))).To(Equal(1.0))
 			Expect(testutil.ToFloat64(metrics.ActiveWorkloadMixings)).To(Equal(3.0))
 
 			// Delete wm1 in resourceNamespace
@@ -935,12 +973,147 @@ var _ = Describe("WorkloadMixing Controller", func() {
 			Expect(testutil.ToFloat64(metrics.ActiveWorkloadMixings)).To(Equal(2.0))
 			expectNoWorkloadMixingAvailableGauge(resourceNamespace, wmMetrics1)
 			expectWorkloadMixingAvailableGauge(otherNamespace, wmMetrics1, 1.0)
-			Expect(metrics.TrackedPartitions.DeleteLabelValues(wmMetrics1)).To(BeFalse())
-			Expect(testutil.ToFloat64(metrics.TrackedPartitions.WithLabelValues(wmMetrics2))).To(Equal(1.0))
+			Expect(metrics.TrackedPartitions.DeleteLabelValues(resourceNamespace, wmMetrics1)).To(BeFalse())
+			Expect(testutil.ToFloat64(metrics.TrackedPartitions.WithLabelValues(otherNamespace, wmMetrics1))).To(Equal(1.0))
+			Expect(testutil.ToFloat64(metrics.TrackedPartitions.WithLabelValues(resourceNamespace, wmMetrics2))).To(Equal(1.0))
 
 			// Clean up remaining metric series
 			metrics.DeleteWorkloadMixingMetrics(otherNamespace, wmMetrics1)
 			metrics.DeleteWorkloadMixingMetrics(resourceNamespace, wmMetrics2)
+		})
+	})
+
+	Context("When enforcing cross-WorkloadMixing partition uniqueness with a running manager", func() {
+		It("detects conflicts and automatically promotes newer WorkloadMixings on spec update and deletion", func() {
+			const (
+				conflictNS   = "partition-conflict-test"
+				partShared   = "shared"
+				partExtra    = "extra"
+				wmOlderName  = "wm-a"
+				wmSecondName = "wm-b"
+				wmThirdName  = "wm-c"
+				timeout      = 10 * time.Second
+				pollInterval = 50 * time.Millisecond
+			)
+
+			ns := &corev1.Namespace{ObjectMeta: metav1.ObjectMeta{Name: conflictNS}}
+			Expect(k8sClient.Create(ctx, ns)).To(Succeed())
+
+			controllerCR := &slinkyv1beta1.Controller{
+				ObjectMeta: metav1.ObjectMeta{
+					Name:      testSlurmClusterName,
+					Namespace: conflictNS,
+				},
+				Spec: slinkyv1beta1.ControllerSpec{
+					SlurmKeyRef: corev1.SecretKeySelector{
+						LocalObjectReference: corev1.LocalObjectReference{Name: testSlurmClusterName},
+						Key:                  keySlurm,
+					},
+					JwtKeyRef: &corev1.SecretKeySelector{
+						LocalObjectReference: corev1.LocalObjectReference{Name: testSlurmClusterName},
+						Key:                  keyJWT,
+					},
+				},
+			}
+			restapiCR := &slinkyv1beta1.RestApi{
+				ObjectMeta: metav1.ObjectMeta{
+					Name:      testSlurmClusterName + "-restapi",
+					Namespace: conflictNS,
+				},
+				Spec: slinkyv1beta1.RestApiSpec{
+					ControllerRef: corev1.LocalObjectReference{Name: testSlurmClusterName},
+				},
+			}
+			Expect(k8sClient.Create(ctx, controllerCR)).To(Succeed())
+			Expect(k8sClient.Create(ctx, restapiCR)).To(Succeed())
+
+			DeferCleanup(func() {
+				for _, name := range []string{wmOlderName, wmSecondName, wmThirdName} {
+					wm := &k8sbridgev1alpha1.WorkloadMixing{ObjectMeta: metav1.ObjectMeta{Name: name, Namespace: conflictNS}}
+					Expect(client.IgnoreNotFound(k8sClient.Delete(ctx, wm))).To(Succeed())
+					metrics.DeleteWorkloadMixingMetrics(conflictNS, name)
+				}
+				Expect(client.IgnoreNotFound(k8sClient.Delete(ctx, restapiCR))).To(Succeed())
+				Expect(client.IgnoreNotFound(k8sClient.Delete(ctx, controllerCR))).To(Succeed())
+			})
+
+			mgr, err := ctrl.NewManager(cfg, ctrl.Options{
+				Scheme:                 k8sClient.Scheme(),
+				Metrics:                metricsserver.Options{BindAddress: "0"},
+				HealthProbeBindAddress: "0",
+				Controller:             ctrlconfig.Controller{SkipNameValidation: ptr.To(true)},
+			})
+			Expect(err).NotTo(HaveOccurred())
+
+			reconciler := &WorkloadMixingReconciler{
+				Client: k8sClient,
+				Scheme: k8sClient.Scheme(),
+			}
+			Expect(reconciler.SetupWithManager(mgr)).To(Succeed())
+
+			mgrCtx, mgrCancel := context.WithCancel(ctx)
+			mgrDone := make(chan struct{})
+			go func() {
+				defer GinkgoRecover()
+				defer close(mgrDone)
+				Expect(mgr.Start(mgrCtx)).To(Succeed())
+			}()
+			DeferCleanup(func() {
+				mgrCancel()
+				Eventually(mgrDone, timeout).Should(BeClosed())
+			})
+			Expect(mgr.GetCache().WaitForCacheSync(mgrCtx)).To(BeTrue())
+
+			expectAvailableCondition := func(name string, status metav1.ConditionStatus, reason, message string) {
+				Eventually(func(g Gomega) {
+					wm := &k8sbridgev1alpha1.WorkloadMixing{}
+					g.Expect(k8sClient.Get(ctx, types.NamespacedName{Namespace: conflictNS, Name: name}, wm)).To(Succeed())
+					cond := meta.FindStatusCondition(wm.Status.Conditions, k8sbridgev1alpha1.ConditionTypeAvailable)
+					g.Expect(cond).NotTo(BeNil())
+					g.Expect(cond.ObservedGeneration).To(Equal(wm.Generation))
+					g.Expect(cond.Status).To(Equal(status))
+					g.Expect(cond.Reason).To(Equal(reason))
+					if message != "" {
+						g.Expect(cond.Message).To(Equal(message))
+					}
+				}, timeout, pollInterval).Should(Succeed())
+			}
+
+			newWM := func(name string, partitions ...string) *k8sbridgev1alpha1.WorkloadMixing {
+				mappings := make([]k8sbridgev1alpha1.PartitionMapping, 0, len(partitions))
+				for _, p := range partitions {
+					mappings = append(mappings, k8sbridgev1alpha1.PartitionMapping{Partition: p, LocalQueue: "q1"})
+				}
+				return &k8sbridgev1alpha1.WorkloadMixing{
+					ObjectMeta: metav1.ObjectMeta{Name: name, Namespace: conflictNS},
+					Spec: k8sbridgev1alpha1.WorkloadMixingSpec{
+						ControllerRef:     corev1.LocalObjectReference{Name: testSlurmClusterName},
+						PartitionsMapping: mappings,
+					},
+				}
+			}
+
+			wmOlder := newWM(wmOlderName, partShared, partExtra)
+			Expect(k8sClient.Create(ctx, wmOlder)).To(Succeed())
+			Expect(k8sClient.Create(ctx, newWM(wmSecondName, partShared))).To(Succeed())
+
+			expectAvailableCondition(wmOlderName, metav1.ConditionTrue, ReasonReconciled, "")
+			expectAvailableCondition(wmSecondName, metav1.ConditionFalse, rules.ReasonPartitionConflict,
+				`Partition "shared" is already claimed by WorkloadMixing "wm-a"`)
+
+			// Dropping the overlapping partition from wm-a must automatically promote wm-b via the sibling watch.
+			Expect(k8sClient.Get(ctx, types.NamespacedName{Namespace: conflictNS, Name: wmOlderName}, wmOlder)).To(Succeed())
+			wmOlder.Spec.PartitionsMapping = []k8sbridgev1alpha1.PartitionMapping{{Partition: partExtra, LocalQueue: "q1"}}
+			Expect(k8sClient.Update(ctx, wmOlder)).To(Succeed())
+			expectAvailableCondition(wmSecondName, metav1.ConditionTrue, ReasonReconciled, "")
+
+			// Creating wm-c on "extra" conflicts with wm-a; deleting wm-a must automatically promote wm-c.
+			Expect(k8sClient.Create(ctx, newWM(wmThirdName, partExtra))).To(Succeed())
+			expectAvailableCondition(wmThirdName, metav1.ConditionFalse, rules.ReasonPartitionConflict,
+				`Partition "extra" is already claimed by WorkloadMixing "wm-a"`)
+
+			Expect(k8sClient.Delete(ctx, wmOlder)).To(Succeed())
+			expectAvailableCondition(wmThirdName, metav1.ConditionTrue, ReasonReconciled, "")
 		})
 	})
 })

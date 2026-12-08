@@ -350,7 +350,7 @@ func (r *SlurmJobReconciler) Reconcile(ctx context.Context, req ctrl.Request) (c
 	}
 	if done {
 		if state.FinalizeDeletingJobSet {
-			if err := r.releaseFinalizerForDeletingJobSet(ctx, req.Namespace, jobID, state.SlurmClient); err != nil {
+			if err := r.releaseFinalizerForDeletingJobSet(ctx, req.Namespace, wmName, state.WM, jobID, state.SlurmClient); err != nil {
 				return ctrl.Result{}, err
 			}
 		}
@@ -422,7 +422,7 @@ func (r *SlurmJobReconciler) fetchState(ctx context.Context, namespace, wmName, 
 			// The Slurm cluster is gone together with its dynamic nodes, so a deleting JobSet is finalized
 			// without node cleanup instead of blocking its deletion forever.
 			logger.Info("Slurm Controller not found, skipping reconciliation", "slurmController", controllerKey)
-			return slurmJobState{FinalizeDeletingJobSet: true}, ReconciliationDone, nil
+			return slurmJobState{WM: wm, FinalizeDeletingJobSet: true}, ReconciliationDone, nil
 		}
 		logger.Info("Slurm client not found in ClientMap, requeuing Slurm job", "slurmController", controllerKey, "requeueAfter", 5*time.Second)
 		return slurmJobState{Result: ctrl.Result{RequeueAfter: 5 * time.Second}}, ReconciliationDone, nil
@@ -438,7 +438,7 @@ func (r *SlurmJobReconciler) fetchState(ctx context.Context, namespace, wmName, 
 			// Return nil to avoid entering an infinite exponential backoff retry loop. A deleting
 			// JobSet is finalized by the caller; JobTeardownReconciler handles other orphaned JobSets.
 			logger.Info("Slurm job not found in Slurm, skipping reconciliation")
-			return slurmJobState{SlurmClient: slurmClient, FinalizeDeletingJobSet: true}, ReconciliationDone, nil
+			return slurmJobState{WM: wm, SlurmClient: slurmClient, FinalizeDeletingJobSet: true}, ReconciliationDone, nil
 		}
 		return slurmJobState{Result: ctrl.Result{}}, ReconciliationDone, fmt.Errorf("failed to fetch job info from Slurm: %w", err)
 	}
@@ -446,11 +446,13 @@ func (r *SlurmJobReconciler) fetchState(ctx context.Context, namespace, wmName, 
 	return slurmJobState{WM: wm, SlurmClient: slurmClient, JobInfo: &jobInfo, Result: ctrl.Result{}}, ReconciliationContinue, nil
 }
 
-// releaseFinalizerForDeletingJobSet finalizes the JobSet of the given Slurm job if it is being deleted.
-// A nil slurmClient skips dynamic node cleanup.
+// releaseFinalizerForDeletingJobSet finalizes the JobSet of the given Slurm job if it is being
+// deleted and owned by the requesting WorkloadMixing. A nil slurmClient skips dynamic node cleanup.
 func (r *SlurmJobReconciler) releaseFinalizerForDeletingJobSet(
 	ctx context.Context,
 	namespace string,
+	wmName string,
+	wm *k8sbridgev1alpha1.WorkloadMixing,
 	jobID string,
 	slurmClient slurmclient.Client,
 ) error {
@@ -461,6 +463,14 @@ func (r *SlurmJobReconciler) releaseFinalizerForDeletingJobSet(
 	}
 	if !isJobSetDeleting(js) {
 		return nil
+	}
+	if !isJobSetOwnedByWM(js, &k8sbridgev1alpha1.WorkloadMixing{ObjectMeta: metav1.ObjectMeta{Name: wmName}}) {
+		log.FromContext(ctx).V(1).Info("JobSet is not owned by this WorkloadMixing, skipping finalization", "jobSet", key.Name)
+		return nil
+	}
+	if wm == nil || !isJobSetOwnedByWM(js, wm) {
+		// The original owner WorkloadMixing (UID) is gone, so release FinalizerJobSet without calling Slurm.
+		return finalizeJobSet(ctx, r.Client, nil, js, r.getSlurmCallTimeout())
 	}
 	return finalizeJobSet(ctx, r.Client, slurmClient, js, r.getSlurmCallTimeout())
 }
@@ -603,6 +613,14 @@ func (r *SlurmJobReconciler) reconcileActiveJob(
 	if err != nil {
 		return ReconciliationDone, ctrl.Result{}, err
 	}
+	if existingJS != nil && !isJobSetOwnedByWM(existingJS, wm) {
+		if isJobSetDeleting(existingJS) && isJobSetOwnedByWM(existingJS, &k8sbridgev1alpha1.WorkloadMixing{ObjectMeta: metav1.ObjectMeta{Name: wm.Name}}) {
+			logger.V(1).Info("Deleting JobSet owner UID is gone, releasing finalizer without Slurm cleanup", "jobSet", jobSetName)
+			return ReconciliationDone, ctrl.Result{}, finalizeJobSet(ctx, r.Client, nil, existingJS, r.getSlurmCallTimeout())
+		}
+		logger.V(1).Info("JobSet is not owned by this WorkloadMixing, skipping reconciliation", "jobSet", jobSetName)
+		return ReconciliationDone, ctrl.Result{}, nil
+	}
 
 	status := activeJobStatus(jobInfo, existingJS)
 	logger.V(1).Info("Evaluated active Slurm job status",
@@ -621,6 +639,10 @@ func (r *SlurmJobReconciler) reconcileActiveJob(
 		return r.handleTerminalJobSet(ctx, wm, slurmClient, jobInfo, existingJS, partition, ReasonJobSetFailed)
 
 	case StatusJobSetMissing:
+		if !wm.IsAvailable() {
+			logger.V(1).Info("WorkloadMixing is not available, skipping missing JobSet cancellation", "jobSet", jobSetName, "partition", partition)
+			return ReconciliationDone, ctrl.Result{}, nil
+		}
 		return r.handleMissingJobSet(ctx, wm, slurmClient, jobInfo, jobID, partition)
 	case StatusJobSetDeleting:
 		return r.handleDeletingJobSet(ctx, wm, slurmClient, jobInfo, existingJS, jobID, partition)
@@ -653,7 +675,7 @@ func (r *SlurmJobReconciler) handleMissingJobSet(
 		return ReconciliationDone, ctrl.Result{}, err
 	}
 	if partition != "" {
-		metrics.RecordJobSync(metrics.StatusError, metrics.ReasonJobSetFailed, wm.Name, partition)
+		metrics.RecordJobSync(metrics.StatusError, metrics.ReasonJobSetFailed, wm.Namespace, wm.Name, partition)
 		r.updateActiveJobsMetric(ctx, wm, partition)
 	}
 	return ReconciliationDone, ctrl.Result{}, nil
@@ -704,9 +726,9 @@ func (r *SlurmJobReconciler) handleTerminalJobSet(
 	if partition != "" {
 		switch reason {
 		case ReasonJobSetCompleted:
-			metrics.RecordJobSync(metrics.StatusSuccess, metrics.ReasonJobSetCompleted, wm.Name, partition)
+			metrics.RecordJobSync(metrics.StatusSuccess, metrics.ReasonJobSetCompleted, wm.Namespace, wm.Name, partition)
 		case ReasonJobSetFailed:
-			metrics.RecordJobSync(metrics.StatusError, metrics.ReasonJobSetFailed, wm.Name, partition)
+			metrics.RecordJobSync(metrics.StatusError, metrics.ReasonJobSetFailed, wm.Namespace, wm.Name, partition)
 		}
 		r.updateActiveJobsMetric(ctx, wm, partition)
 	}
@@ -766,7 +788,7 @@ func (r *SlurmJobReconciler) reconcileNewJob(
 
 	logger.Info("New Slurm job appeared", "partition", partition, "jobName", ptr.Deref(jobInfo.Name, ""))
 
-	metrics.RecordJobDiscovered(wm.Name, partition)
+	metrics.RecordJobDiscovered(wm.Namespace, wm.Name, partition)
 
 	obj, done, err := r.translateSlurmJobToJobset(ctx, wm, slurmClient, jobInfo, jobID, partition)
 	if done || err != nil {
@@ -782,12 +804,12 @@ func (r *SlurmJobReconciler) reconcileNewJob(
 	}
 
 	if created {
-		metrics.RecordJobSync(metrics.StatusSuccess, metrics.ReasonJobSetCreated, wm.Name, partition)
+		metrics.RecordJobSync(metrics.StatusSuccess, metrics.ReasonJobSetCreated, wm.Namespace, wm.Name, partition)
 		r.updateActiveJobsMetric(ctx, wm, partition)
 	}
 
 	if err := r.releaseHold(ctx, slurmClient, jobInfo, obj); err != nil {
-		metrics.RecordJobSync(metrics.StatusError, metrics.ReasonSlurmUpdateError, wm.Name, partition)
+		metrics.RecordJobSync(metrics.StatusError, metrics.ReasonSlurmUpdateError, wm.Namespace, wm.Name, partition)
 		return ctrl.Result{}, err
 	}
 
@@ -813,7 +835,7 @@ func (r *SlurmJobReconciler) newJobCheckMultiPartition(ctx context.Context, wm *
 		}
 
 		if anyMapped {
-			metrics.RecordJobSync(metrics.StatusError, metrics.ReasonTranslationError, wm.Name, partition)
+			metrics.RecordJobSync(metrics.StatusError, metrics.ReasonTranslationError, wm.Namespace, wm.Name, partition)
 			logger.Info("Job requests multiple partitions and at least one is mapped, cancelling job", "partitions", partition)
 			if r.Recorder != nil {
 				r.Recorder.Eventf(wm, corev1.EventTypeWarning, "JobTranslationFailed", "Multi-partition jobs with multiple mapped partitions are not supported: %s", partition)
@@ -852,10 +874,10 @@ func (r *SlurmJobReconciler) translateSlurmJobToJobset(ctx context.Context, wm *
 	start := time.Now()
 	obj, err := translator.Translate(jobInfo, &wm.Spec, controllerCR)
 	duration := time.Since(start)
-	metrics.RecordJobTranslationDuration(wm.Name, partition, duration)
+	metrics.RecordJobTranslationDuration(wm.Namespace, wm.Name, partition, duration)
 
 	if err != nil {
-		metrics.RecordJobSync(metrics.StatusError, metrics.ReasonTranslationError, wm.Name, partition)
+		metrics.RecordJobSync(metrics.StatusError, metrics.ReasonTranslationError, wm.Namespace, wm.Name, partition)
 		logger.Error(err, "Failed to translate Slurm job, cancelling job", "partition", partition)
 		if r.Recorder != nil {
 			r.Recorder.Eventf(wm, corev1.EventTypeWarning, "JobTranslationFailed", "Failed to translate Slurm job %s: %v", jobID, err)
@@ -944,7 +966,7 @@ func (r *SlurmJobReconciler) handleJobSetAdmissionRejection(
 	logger := log.FromContext(ctx)
 	msg := admissionRejectionMessage(createErr)
 
-	metrics.RecordJobSync(metrics.StatusError, metrics.ReasonJobSetAdmissionRejected, wm.Name, partition)
+	metrics.RecordJobSync(metrics.StatusError, metrics.ReasonJobSetAdmissionRejected, wm.Namespace, wm.Name, partition)
 	logger.Error(createErr, "JobSet creation was rejected, cancelling Slurm job", "partition", partition)
 	if r.Recorder != nil {
 		r.Recorder.Eventf(wm, corev1.EventTypeWarning, "JobSetAdmissionRejected", "JobSet for Slurm job %s was rejected: %s", jobID, msg)
@@ -1170,5 +1192,5 @@ func (r *SlurmJobReconciler) updateActiveJobsMetric(ctx context.Context, wm *k8s
 		log.FromContext(ctx).Error(err, "Failed to count active JobSets for metric", "partition", partition)
 		return
 	}
-	metrics.SetActiveJobs(wm.Name, partition, count)
+	metrics.SetActiveJobs(wm.Namespace, wm.Name, partition, count)
 }
