@@ -226,8 +226,8 @@ func TestJobTeardownReconciler_HandleTeardown_Success(t *testing.T) {
 		Recorder: fakeRecorder,
 	}
 
-	metrics.SetActiveJobs(wm.Name, testBatchPartition, 1)
-	initialSync := testutil.ToFloat64(metrics.JobsSync.WithLabelValues(metrics.StatusSuccess, metrics.ReasonJobCompleted, wm.Name, testBatchPartition))
+	metrics.SetActiveJobs(wm.Namespace, wm.Name, testBatchPartition, 1)
+	initialSync := testutil.ToFloat64(metrics.JobsSync.WithLabelValues(metrics.StatusSuccess, metrics.ReasonJobCompleted, wm.Namespace, wm.Name, testBatchPartition))
 
 	ev := slurmtypes.SlurmJobTeardownEvent{
 		JobID: "101",
@@ -262,13 +262,13 @@ func TestJobTeardownReconciler_HandleTeardown_Success(t *testing.T) {
 	}
 
 	// Verify JobsSync metric incremented
-	newSync := testutil.ToFloat64(metrics.JobsSync.WithLabelValues(metrics.StatusSuccess, metrics.ReasonJobCompleted, wm.Name, testBatchPartition))
+	newSync := testutil.ToFloat64(metrics.JobsSync.WithLabelValues(metrics.StatusSuccess, metrics.ReasonJobCompleted, wm.Namespace, wm.Name, testBatchPartition))
 	if newSync != initialSync+1 {
 		t.Errorf("Expected JobsSync %f, got %f", initialSync+1, newSync)
 	}
 
 	// Verify ActiveJobs gauge updated to 0
-	activeJobs := testutil.ToFloat64(metrics.ActiveJobs.WithLabelValues(wm.Name, testBatchPartition))
+	activeJobs := testutil.ToFloat64(metrics.ActiveJobs.WithLabelValues(wm.Namespace, wm.Name, testBatchPartition))
 	if activeJobs != 0 {
 		t.Errorf("Expected ActiveJobs gauge 0, got %f", activeJobs)
 	}

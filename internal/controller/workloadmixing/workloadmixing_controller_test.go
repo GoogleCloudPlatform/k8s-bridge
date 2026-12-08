@@ -944,21 +944,22 @@ var _ = Describe("WorkloadMixing Controller", func() {
 			Expect(err).NotTo(HaveOccurred())
 
 			expectWorkloadMixingAvailableGauge(resourceNamespace, wmMetrics1, 0.0)
-			Expect(testutil.ToFloat64(metrics.TrackedPartitions.WithLabelValues(wmMetrics1))).To(Equal(2.0))
+			Expect(testutil.ToFloat64(metrics.TrackedPartitions.WithLabelValues(resourceNamespace, wmMetrics1))).To(Equal(2.0))
 			Expect(testutil.ToFloat64(metrics.ActiveWorkloadMixings)).To(Equal(3.0))
-			Expect(testutil.ToFloat64(metrics.ActiveJobs.WithLabelValues(wmMetrics1, "p1"))).To(Equal(1.0))
-			Expect(testutil.ToFloat64(metrics.ActiveJobs.WithLabelValues(wmMetrics1, "p2"))).To(Equal(0.0))
+			Expect(testutil.ToFloat64(metrics.ActiveJobs.WithLabelValues(resourceNamespace, wmMetrics1, "p1"))).To(Equal(1.0))
+			Expect(testutil.ToFloat64(metrics.ActiveJobs.WithLabelValues(resourceNamespace, wmMetrics1, "p2"))).To(Equal(0.0))
 
 			// Reconcile same-named wm1 in otherNamespace (Controller + RestApi present -> Available=True -> 1.0)
 			_, err = r.Reconcile(ctx, reconcile.Request{NamespacedName: types.NamespacedName{Namespace: otherNamespace, Name: wmMetrics1}})
 			Expect(err).NotTo(HaveOccurred())
 			expectWorkloadMixingAvailableGauge(otherNamespace, wmMetrics1, 1.0)
+			Expect(testutil.ToFloat64(metrics.TrackedPartitions.WithLabelValues(otherNamespace, wmMetrics1))).To(Equal(1.0))
 
 			// Reconcile wm2
 			_, err = r.Reconcile(ctx, reconcile.Request{NamespacedName: types.NamespacedName{Namespace: resourceNamespace, Name: wmMetrics2}})
 			Expect(err).NotTo(HaveOccurred())
 
-			Expect(testutil.ToFloat64(metrics.TrackedPartitions.WithLabelValues(wmMetrics2))).To(Equal(1.0))
+			Expect(testutil.ToFloat64(metrics.TrackedPartitions.WithLabelValues(resourceNamespace, wmMetrics2))).To(Equal(1.0))
 			Expect(testutil.ToFloat64(metrics.ActiveWorkloadMixings)).To(Equal(3.0))
 
 			// Delete wm1 in resourceNamespace
@@ -970,8 +971,9 @@ var _ = Describe("WorkloadMixing Controller", func() {
 			Expect(testutil.ToFloat64(metrics.ActiveWorkloadMixings)).To(Equal(2.0))
 			expectNoWorkloadMixingAvailableGauge(resourceNamespace, wmMetrics1)
 			expectWorkloadMixingAvailableGauge(otherNamespace, wmMetrics1, 1.0)
-			Expect(metrics.TrackedPartitions.DeleteLabelValues(wmMetrics1)).To(BeFalse())
-			Expect(testutil.ToFloat64(metrics.TrackedPartitions.WithLabelValues(wmMetrics2))).To(Equal(1.0))
+			Expect(metrics.TrackedPartitions.DeleteLabelValues(resourceNamespace, wmMetrics1)).To(BeFalse())
+			Expect(testutil.ToFloat64(metrics.TrackedPartitions.WithLabelValues(otherNamespace, wmMetrics1))).To(Equal(1.0))
+			Expect(testutil.ToFloat64(metrics.TrackedPartitions.WithLabelValues(resourceNamespace, wmMetrics2))).To(Equal(1.0))
 
 			// Clean up remaining metric series
 			metrics.DeleteWorkloadMixingMetrics(otherNamespace, wmMetrics1)

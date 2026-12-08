@@ -590,9 +590,9 @@ func (e *reconcileTestEnv) verifyNoSlurmUpdates() {
 }
 
 func (e *reconcileTestEnv) jobsDiscoveredCount() float64 {
-	return testutil.ToFloat64(metrics.JobsDiscovered.WithLabelValues(reconWmName, reconPartitionName))
+	return testutil.ToFloat64(metrics.JobsDiscovered.WithLabelValues(reconNamespace, reconWmName, reconPartitionName))
 }
 
 func (e *reconcileTestEnv) jobsSyncCount(status, reason string) float64 {
-	return testutil.ToFloat64(metrics.JobsSync.WithLabelValues(status, reason, reconWmName, reconPartitionName))
+	return testutil.ToFloat64(metrics.JobsSync.WithLabelValues(status, reason, reconNamespace, reconWmName, reconPartitionName))
 }

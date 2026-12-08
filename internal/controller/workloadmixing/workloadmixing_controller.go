@@ -146,7 +146,7 @@ func (r *WorkloadMixingReconciler) cleanupWorkloadMixingMetrics(ctx context.Cont
 
 func (r *WorkloadMixingReconciler) updateWorkloadMixingMetrics(ctx context.Context, wm *k8sbridgev1alpha1.WorkloadMixing) {
 	metrics.SetWorkloadMixingAvailable(wm.Namespace, wm.Name, wm.IsAvailable())
-	metrics.SetTrackedPartitions(wm.Name, len(wm.Spec.PartitionsMapping))
+	metrics.SetTrackedPartitions(wm.Namespace, wm.Name, len(wm.Spec.PartitionsMapping))
 	r.updateActiveWorkloadMixingsMetrics(ctx)
 	r.updateActiveJobsMetrics(ctx, wm)
 }
@@ -158,7 +158,7 @@ func (r *WorkloadMixingReconciler) updateActiveJobsMetrics(ctx context.Context, 
 			log.FromContext(ctx).Error(err, "Failed to count active JobSets for metric", "partition", pm.Partition)
 			continue
 		}
-		metrics.SetActiveJobs(wm.Name, pm.Partition, count)
+		metrics.SetActiveJobs(wm.Namespace, wm.Name, pm.Partition, count)
 	}
 }
 
