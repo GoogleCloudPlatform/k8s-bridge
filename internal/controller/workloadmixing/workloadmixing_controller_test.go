@@ -543,8 +543,10 @@ var _ = Describe("WorkloadMixing Controller", func() {
 					msg := reconciled.Status.Conditions[0].Message
 					Expect(reconciled.Status.Conditions[0].Status).To(Equal(metav1.ConditionFalse))
 					Expect(reconciled.Status.Conditions[0].Reason).To(Equal("FirstRuleFailed"))
-					Expect(len(msg)).To(BeNumerically("<=", maxConditionMessageLength))
-					Expect(msg).To(HaveSuffix(truncatedMessageSuffix))
+					// Byte 32765 (maxConditionMessageLength - len("...")) lands on the second byte of the 3rd "ż",
+					// so truncation backs up 1 byte to keep the first two "ż" runes intact (32767 bytes total).
+					Expect(msg).To(HaveLen(maxConditionMessageLength - 1))
+					Expect(msg).To(HaveSuffix("; żż" + truncatedMessageSuffix))
 					Expect(utf8.ValidString(msg)).To(BeTrue())
 					expectWorkloadMixingAvailableGauge(resourceNamespace, resourceName, 0.0)
 				},
