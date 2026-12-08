@@ -19,6 +19,7 @@ package workloadmixing
 import (
 	"context"
 	"strings"
+	"unicode/utf8"
 
 	corev1 "k8s.io/api/core/v1"
 	"k8s.io/apimachinery/pkg/api/meta"
@@ -146,7 +147,7 @@ func (r *WorkloadMixingReconciler) cleanupWorkloadMixingMetrics(ctx context.Cont
 
 func (r *WorkloadMixingReconciler) updateWorkloadMixingMetrics(ctx context.Context, wm *k8sbridgev1alpha1.WorkloadMixing) {
 	metrics.SetWorkloadMixingAvailable(wm.Namespace, wm.Name, wm.IsAvailable())
-	metrics.SetTrackedPartitions(wm.Name, len(wm.Spec.PartitionsMapping))
+	metrics.SetTrackedPartitions(wm.Namespace, wm.Name, len(wm.Spec.PartitionsMapping))
 	r.updateActiveWorkloadMixingsMetrics(ctx)
 	r.updateActiveJobsMetrics(ctx, wm)
 }
@@ -158,7 +159,7 @@ func (r *WorkloadMixingReconciler) updateActiveJobsMetrics(ctx context.Context, 
 			log.FromContext(ctx).Error(err, "Failed to count active JobSets for metric", "partition", pm.Partition)
 			continue
 		}
-		metrics.SetActiveJobs(wm.Name, pm.Partition, count)
+		metrics.SetActiveJobs(wm.Namespace, wm.Name, pm.Partition, count)
 	}
 }
 
@@ -178,8 +179,26 @@ func (r *WorkloadMixingReconciler) updateActiveWorkloadMixingsMetrics(ctx contex
 	metrics.SetActiveWorkloadMixings(count)
 }
 
-// ReasonReconciled indicates all WorkloadMixing validation rules succeeded.
-const ReasonReconciled = "Reconciled"
+const (
+	// ReasonReconciled indicates all WorkloadMixing validation rules succeeded.
+	ReasonReconciled = "Reconciled"
+	// maxConditionMessageLength matches the Kubernetes metav1.Condition.Message OpenAPI maxLength (32768).
+	maxConditionMessageLength = 32768
+	truncatedMessageSuffix    = "..."
+)
+
+// truncateConditionMessage shortens msg to at most maxConditionMessageLength bytes,
+// appending truncatedMessageSuffix without splitting a UTF-8 character.
+func truncateConditionMessage(msg string) string {
+	if len(msg) <= maxConditionMessageLength {
+		return msg
+	}
+	cut := maxConditionMessageLength - len(truncatedMessageSuffix)
+	for cut > 0 && !utf8.RuneStart(msg[cut]) {
+		cut--
+	}
+	return msg[:cut] + truncatedMessageSuffix
+}
 
 func (r *WorkloadMixingReconciler) evaluateAvailability(ctx context.Context, wm *k8sbridgev1alpha1.WorkloadMixing) (metav1.Condition, error) {
 	var firstReason string
@@ -204,7 +223,7 @@ func (r *WorkloadMixingReconciler) evaluateAvailability(ctx context.Context, wm 
 			Status:             metav1.ConditionFalse,
 			ObservedGeneration: wm.Generation,
 			Reason:             firstReason,
-			Message:            strings.Join(messages, "; "),
+			Message:            truncateConditionMessage(strings.Join(messages, "; ")),
 		}, nil
 	}
 

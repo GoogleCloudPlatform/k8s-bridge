@@ -19,7 +19,9 @@ package workloadmixing
 import (
 	"context"
 	"fmt"
+	"strings"
 	"time"
+	"unicode/utf8"
 
 	. "github.com/onsi/ginkgo/v2"
 	. "github.com/onsi/gomega"
@@ -528,6 +530,38 @@ var _ = Describe("WorkloadMixing Controller", func() {
 					expectWorkloadMixingAvailableGauge(resourceNamespace, resourceName, 0.0)
 				},
 			}),
+			Entry("reconciliation truncates aggregated rule messages exceeding maxConditionMessageLength on a valid UTF-8 boundary", testCase{
+				setup:       createCR,
+				teardown:    deleteCR,
+				getRecorder: func() record.EventRecorder { return record.NewFakeRecorder(10) },
+				rules: []rules.ValidationRule{
+					staticRule{failure: &rules.ValidationFailure{
+						Reason:  "FirstRuleFailed",
+						Message: strings.Repeat("a", maxConditionMessageLength-10),
+					}},
+					staticRule{failure: &rules.ValidationFailure{
+						Reason:  "SecondRuleFailed",
+						Message: strings.Repeat("ż", 50),
+					}},
+				},
+				req:            reconcile.Request{NamespacedName: typeNamespacedName},
+				expectErr:      false,
+				expectedResult: reconcile.Result{},
+				validate: func(ctx context.Context, rec record.EventRecorder) {
+					reconciled := &k8sbridgev1alpha1.WorkloadMixing{}
+					Expect(k8sClient.Get(ctx, typeNamespacedName, reconciled)).To(Succeed())
+					Expect(reconciled.Status.Conditions).To(HaveLen(1))
+					msg := reconciled.Status.Conditions[0].Message
+					Expect(reconciled.Status.Conditions[0].Status).To(Equal(metav1.ConditionFalse))
+					Expect(reconciled.Status.Conditions[0].Reason).To(Equal("FirstRuleFailed"))
+					// Byte 32765 (maxConditionMessageLength - len("...")) lands on the second byte of the 3rd "ż",
+					// so truncation backs up 1 byte to keep the first two "ż" runes intact (32767 bytes total).
+					Expect(msg).To(HaveLen(maxConditionMessageLength - 1))
+					Expect(msg).To(HaveSuffix("; żż" + truncatedMessageSuffix))
+					Expect(utf8.ValidString(msg)).To(BeTrue())
+					expectWorkloadMixingAvailableGauge(resourceNamespace, resourceName, 0.0)
+				},
+			}),
 			Entry("reconciliation returns error without mutating existing Available=True status when a ValidationRule returns a runtime error", testCase{
 				setup: func(ctx context.Context) {
 					createCR(ctx)
@@ -984,21 +1018,22 @@ var _ = Describe("WorkloadMixing Controller", func() {
 			Expect(err).NotTo(HaveOccurred())
 
 			expectWorkloadMixingAvailableGauge(resourceNamespace, wmMetrics1, 0.0)
-			Expect(testutil.ToFloat64(metrics.TrackedPartitions.WithLabelValues(wmMetrics1))).To(Equal(2.0))
+			Expect(testutil.ToFloat64(metrics.TrackedPartitions.WithLabelValues(resourceNamespace, wmMetrics1))).To(Equal(2.0))
 			Expect(testutil.ToFloat64(metrics.ActiveWorkloadMixings)).To(Equal(3.0))
-			Expect(testutil.ToFloat64(metrics.ActiveJobs.WithLabelValues(wmMetrics1, "p1"))).To(Equal(1.0))
-			Expect(testutil.ToFloat64(metrics.ActiveJobs.WithLabelValues(wmMetrics1, "p2"))).To(Equal(0.0))
+			Expect(testutil.ToFloat64(metrics.ActiveJobs.WithLabelValues(resourceNamespace, wmMetrics1, "p1"))).To(Equal(1.0))
+			Expect(testutil.ToFloat64(metrics.ActiveJobs.WithLabelValues(resourceNamespace, wmMetrics1, "p2"))).To(Equal(0.0))
 
 			// Reconcile same-named wm1 in otherNamespace (Controller + RestApi present -> Available=True -> 1.0)
 			_, err = r.Reconcile(ctx, reconcile.Request{NamespacedName: types.NamespacedName{Namespace: otherNamespace, Name: wmMetrics1}})
 			Expect(err).NotTo(HaveOccurred())
 			expectWorkloadMixingAvailableGauge(otherNamespace, wmMetrics1, 1.0)
+			Expect(testutil.ToFloat64(metrics.TrackedPartitions.WithLabelValues(otherNamespace, wmMetrics1))).To(Equal(1.0))
 
 			// Reconcile wm2
 			_, err = r.Reconcile(ctx, reconcile.Request{NamespacedName: types.NamespacedName{Namespace: resourceNamespace, Name: wmMetrics2}})
 			Expect(err).NotTo(HaveOccurred())
 
-			Expect(testutil.ToFloat64(metrics.TrackedPartitions.WithLabelValues(wmMetrics2))).To(Equal(1.0))
+			Expect(testutil.ToFloat64(metrics.TrackedPartitions.WithLabelValues(resourceNamespace, wmMetrics2))).To(Equal(1.0))
 			Expect(testutil.ToFloat64(metrics.ActiveWorkloadMixings)).To(Equal(3.0))
 
 			// Delete wm1 in resourceNamespace
@@ -1010,8 +1045,9 @@ var _ = Describe("WorkloadMixing Controller", func() {
 			Expect(testutil.ToFloat64(metrics.ActiveWorkloadMixings)).To(Equal(2.0))
 			expectNoWorkloadMixingAvailableGauge(resourceNamespace, wmMetrics1)
 			expectWorkloadMixingAvailableGauge(otherNamespace, wmMetrics1, 1.0)
-			Expect(metrics.TrackedPartitions.DeleteLabelValues(wmMetrics1)).To(BeFalse())
-			Expect(testutil.ToFloat64(metrics.TrackedPartitions.WithLabelValues(wmMetrics2))).To(Equal(1.0))
+			Expect(metrics.TrackedPartitions.DeleteLabelValues(resourceNamespace, wmMetrics1)).To(BeFalse())
+			Expect(testutil.ToFloat64(metrics.TrackedPartitions.WithLabelValues(otherNamespace, wmMetrics1))).To(Equal(1.0))
+			Expect(testutil.ToFloat64(metrics.TrackedPartitions.WithLabelValues(resourceNamespace, wmMetrics2))).To(Equal(1.0))
 
 			// Clean up remaining metric series
 			metrics.DeleteWorkloadMixingMetrics(otherNamespace, wmMetrics1)
