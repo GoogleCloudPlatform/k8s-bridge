@@ -348,7 +348,7 @@ func TestReconcile_JobSetAdmissionRejection(t *testing.T) {
 				build()
 			env := newReconcileTestEnv(t, withPendingSlurmJobs(job), withInterceptors(rejectJobSetCreate(tc.createErr)))
 
-			rejectedMetric := metrics.JobsSync.WithLabelValues(metrics.StatusError, metrics.ReasonJobSetAdmissionRejected, reconWmName, reconPartitionName)
+			rejectedMetric := metrics.JobsSync.WithLabelValues(metrics.StatusError, metrics.ReasonJobSetAdmissionRejected, reconNamespace, reconWmName, reconPartitionName)
 			initRejected := testutil.ToFloat64(rejectedMetric)
 
 			_, err := env.reconcile()

@@ -1938,8 +1938,8 @@ func TestReconcile_Metrics_CreationAndCompletion(t *testing.T) {
 
 	env := newReconcileTestEnv(t, withPendingSlurmJobs(job))
 
-	initDiscovered := testutil.ToFloat64(metrics.JobsDiscovered.WithLabelValues(reconWmName, reconPartitionName))
-	initCreated := testutil.ToFloat64(metrics.JobsSync.WithLabelValues(metrics.StatusSuccess, metrics.ReasonJobSetCreated, reconWmName, reconPartitionName))
+	initDiscovered := testutil.ToFloat64(metrics.JobsDiscovered.WithLabelValues(reconNamespace, reconWmName, reconPartitionName))
+	initCreated := testutil.ToFloat64(metrics.JobsSync.WithLabelValues(metrics.StatusSuccess, metrics.ReasonJobSetCreated, reconNamespace, reconWmName, reconPartitionName))
 
 	// 1. Reconcile new job creation
 	res, err := env.reconcile()
@@ -1950,13 +1950,13 @@ func TestReconcile_Metrics_CreationAndCompletion(t *testing.T) {
 		t.Errorf("Expected empty result, got %v", res)
 	}
 
-	if val := testutil.ToFloat64(metrics.JobsDiscovered.WithLabelValues(reconWmName, reconPartitionName)); val != initDiscovered+1 {
+	if val := testutil.ToFloat64(metrics.JobsDiscovered.WithLabelValues(reconNamespace, reconWmName, reconPartitionName)); val != initDiscovered+1 {
 		t.Errorf("Expected JobsDiscovered %f, got %f", initDiscovered+1, val)
 	}
-	if val := testutil.ToFloat64(metrics.JobsSync.WithLabelValues(metrics.StatusSuccess, metrics.ReasonJobSetCreated, reconWmName, reconPartitionName)); val != initCreated+1 {
+	if val := testutil.ToFloat64(metrics.JobsSync.WithLabelValues(metrics.StatusSuccess, metrics.ReasonJobSetCreated, reconNamespace, reconWmName, reconPartitionName)); val != initCreated+1 {
 		t.Errorf("Expected JobsSync (created) %f, got %f", initCreated+1, val)
 	}
-	if val := testutil.ToFloat64(metrics.ActiveJobs.WithLabelValues(reconWmName, reconPartitionName)); val != 1.0 {
+	if val := testutil.ToFloat64(metrics.ActiveJobs.WithLabelValues(reconNamespace, reconWmName, reconPartitionName)); val != 1.0 {
 		t.Errorf("Expected ActiveJobs 1.0, got %f", val)
 	}
 
@@ -1970,16 +1970,16 @@ func TestReconcile_Metrics_CreationAndCompletion(t *testing.T) {
 		withPendingSlurmJobs(job),
 	)
 
-	initCompleted := testutil.ToFloat64(metrics.JobsSync.WithLabelValues(metrics.StatusSuccess, metrics.ReasonJobSetCompleted, reconWmName, reconPartitionName))
+	initCompleted := testutil.ToFloat64(metrics.JobsSync.WithLabelValues(metrics.StatusSuccess, metrics.ReasonJobSetCompleted, reconNamespace, reconWmName, reconPartitionName))
 	_, err = envCompleted.reconcile()
 	if err != nil {
 		t.Fatalf("Reconcile on completed JobSet failed: %v", err)
 	}
 
-	if val := testutil.ToFloat64(metrics.JobsSync.WithLabelValues(metrics.StatusSuccess, metrics.ReasonJobSetCompleted, reconWmName, reconPartitionName)); val != initCompleted+1 {
+	if val := testutil.ToFloat64(metrics.JobsSync.WithLabelValues(metrics.StatusSuccess, metrics.ReasonJobSetCompleted, reconNamespace, reconWmName, reconPartitionName)); val != initCompleted+1 {
 		t.Errorf("Expected JobsSync (completed) %f, got %f", initCompleted+1, val)
 	}
-	if val := testutil.ToFloat64(metrics.ActiveJobs.WithLabelValues(reconWmName, reconPartitionName)); val != 0.0 {
+	if val := testutil.ToFloat64(metrics.ActiveJobs.WithLabelValues(reconNamespace, reconWmName, reconPartitionName)); val != 0.0 {
 		t.Errorf("Expected ActiveJobs 0.0 after completion, got %f", val)
 	}
 }
@@ -1994,14 +1994,14 @@ func TestReconcile_Metrics_TranslationError(t *testing.T) {
 
 	env := newReconcileTestEnv(t, withPendingSlurmJobs(job))
 
-	initErrors := testutil.ToFloat64(metrics.JobsSync.WithLabelValues(metrics.StatusError, metrics.ReasonTranslationError, reconWmName, reconPartitionName))
+	initErrors := testutil.ToFloat64(metrics.JobsSync.WithLabelValues(metrics.StatusError, metrics.ReasonTranslationError, reconNamespace, reconWmName, reconPartitionName))
 
 	_, err := env.reconcile()
 	if err != nil {
 		t.Fatalf("Reconcile failed: %v", err)
 	}
 
-	if val := testutil.ToFloat64(metrics.JobsSync.WithLabelValues(metrics.StatusError, metrics.ReasonTranslationError, reconWmName, reconPartitionName)); val != initErrors+1 {
+	if val := testutil.ToFloat64(metrics.JobsSync.WithLabelValues(metrics.StatusError, metrics.ReasonTranslationError, reconNamespace, reconWmName, reconPartitionName)); val != initErrors+1 {
 		t.Errorf("Expected JobsSync (translation_error) %f, got %f", initErrors+1, val)
 	}
 }
@@ -2021,14 +2021,14 @@ func TestReconcile_Metrics_JobSetFailed(t *testing.T) {
 		withPendingSlurmJobs(job),
 	)
 
-	initFailed := testutil.ToFloat64(metrics.JobsSync.WithLabelValues(metrics.StatusError, metrics.ReasonJobSetFailed, reconWmName, reconPartitionName))
+	initFailed := testutil.ToFloat64(metrics.JobsSync.WithLabelValues(metrics.StatusError, metrics.ReasonJobSetFailed, reconNamespace, reconWmName, reconPartitionName))
 
 	_, err := env.reconcile()
 	if err != nil {
 		t.Fatalf("Reconcile failed: %v", err)
 	}
 
-	if val := testutil.ToFloat64(metrics.JobsSync.WithLabelValues(metrics.StatusError, metrics.ReasonJobSetFailed, reconWmName, reconPartitionName)); val != initFailed+1 {
+	if val := testutil.ToFloat64(metrics.JobsSync.WithLabelValues(metrics.StatusError, metrics.ReasonJobSetFailed, reconNamespace, reconWmName, reconPartitionName)); val != initFailed+1 {
 		t.Errorf("Expected JobsSync (jobset_failed) %f, got %f", initFailed+1, val)
 	}
 }
@@ -2042,18 +2042,18 @@ func TestReconcile_Metrics_JobSetMissing(t *testing.T) {
 
 	env := newReconcileTestEnv(t, withPendingSlurmJobs(job))
 
-	initActive := testutil.ToFloat64(metrics.ActiveJobs.WithLabelValues(reconWmName, reconPartitionName))
-	initFailed := testutil.ToFloat64(metrics.JobsSync.WithLabelValues(metrics.StatusError, metrics.ReasonJobSetFailed, reconWmName, reconPartitionName))
+	initActive := testutil.ToFloat64(metrics.ActiveJobs.WithLabelValues(reconNamespace, reconWmName, reconPartitionName))
+	initFailed := testutil.ToFloat64(metrics.JobsSync.WithLabelValues(metrics.StatusError, metrics.ReasonJobSetFailed, reconNamespace, reconWmName, reconPartitionName))
 
 	_, err := env.reconcile()
 	if err != nil {
 		t.Fatalf("Reconcile failed: %v", err)
 	}
 
-	if val := testutil.ToFloat64(metrics.JobsSync.WithLabelValues(metrics.StatusError, metrics.ReasonJobSetFailed, reconWmName, reconPartitionName)); val != initFailed+1 {
+	if val := testutil.ToFloat64(metrics.JobsSync.WithLabelValues(metrics.StatusError, metrics.ReasonJobSetFailed, reconNamespace, reconWmName, reconPartitionName)); val != initFailed+1 {
 		t.Errorf("Expected JobsSync (jobset_failed) %f, got %f", initFailed+1, val)
 	}
-	if val := testutil.ToFloat64(metrics.ActiveJobs.WithLabelValues(reconWmName, reconPartitionName)); val != initActive {
+	if val := testutil.ToFloat64(metrics.ActiveJobs.WithLabelValues(reconNamespace, reconWmName, reconPartitionName)); val != initActive {
 		t.Errorf("Expected ActiveJobs to remain %f, got %f", initActive, val)
 	}
 }
@@ -2071,18 +2071,18 @@ func TestReconcile_Metrics_ExistingJobSet_NoDoubleCount(t *testing.T) {
 		withPendingSlurmJobs(job),
 	)
 
-	initCreated := testutil.ToFloat64(metrics.JobsSync.WithLabelValues(metrics.StatusSuccess, metrics.ReasonJobSetCreated, reconWmName, reconPartitionName))
-	initActive := testutil.ToFloat64(metrics.ActiveJobs.WithLabelValues(reconWmName, reconPartitionName))
+	initCreated := testutil.ToFloat64(metrics.JobsSync.WithLabelValues(metrics.StatusSuccess, metrics.ReasonJobSetCreated, reconNamespace, reconWmName, reconPartitionName))
+	initActive := testutil.ToFloat64(metrics.ActiveJobs.WithLabelValues(reconNamespace, reconWmName, reconPartitionName))
 
 	_, err := env.reconcile()
 	if err != nil {
 		t.Fatalf("Reconcile failed: %v", err)
 	}
 
-	if val := testutil.ToFloat64(metrics.JobsSync.WithLabelValues(metrics.StatusSuccess, metrics.ReasonJobSetCreated, reconWmName, reconPartitionName)); val != initCreated {
+	if val := testutil.ToFloat64(metrics.JobsSync.WithLabelValues(metrics.StatusSuccess, metrics.ReasonJobSetCreated, reconNamespace, reconWmName, reconPartitionName)); val != initCreated {
 		t.Errorf("Expected JobsSync (created) to remain %f, got %f", initCreated, val)
 	}
-	if val := testutil.ToFloat64(metrics.ActiveJobs.WithLabelValues(reconWmName, reconPartitionName)); val != initActive {
+	if val := testutil.ToFloat64(metrics.ActiveJobs.WithLabelValues(reconNamespace, reconWmName, reconPartitionName)); val != initActive {
 		t.Errorf("Expected ActiveJobs to remain %f, got %f", initActive, val)
 	}
 }
@@ -2382,7 +2382,7 @@ func TestReconcile_NewJob_ExplicitHold_DefersWithoutLoggingOrMetrics(t *testing.
 
 			ctx, recorded := newObservedLoggerContext(t.Context())
 
-			initDiscovered := testutil.ToFloat64(metrics.JobsDiscovered.WithLabelValues(reconWmName, reconPartitionName))
+			initDiscovered := testutil.ToFloat64(metrics.JobsDiscovered.WithLabelValues(reconNamespace, reconWmName, reconPartitionName))
 
 			res, err := env.reconcile(ctx)
 			if err != nil {
@@ -2402,7 +2402,7 @@ func TestReconcile_NewJob_ExplicitHold_DefersWithoutLoggingOrMetrics(t *testing.
 				t.Errorf("Did not expect 'New Slurm job appeared' for explicitly held job, got %d", got)
 			}
 
-			if val := testutil.ToFloat64(metrics.JobsDiscovered.WithLabelValues(reconWmName, reconPartitionName)); val != initDiscovered {
+			if val := testutil.ToFloat64(metrics.JobsDiscovered.WithLabelValues(reconNamespace, reconWmName, reconPartitionName)); val != initDiscovered {
 				t.Errorf("Expected JobsDiscovered to remain %f, got %f", initDiscovered, val)
 			}
 		})

@@ -35,7 +35,9 @@ import (
 )
 
 const (
+	testNamespace                = "slurm"
 	labelWorkloadMixingNamespace = "workload_mixing_namespace"
+	labelControllerNamespace     = "controller_namespace"
 	labelController              = "controller"
 	labelWorkloadMixing          = "workload_mixing"
 	labelPartition               = "partition"
@@ -75,71 +77,94 @@ func TestMetricsRegistration(t *testing.T) {
 }
 
 func TestPollerMetrics(t *testing.T) {
+	ns := testNamespace
+	otherNs := "other-slurm"
 	controller := "test-controller"
 
 	// Test RecordPollerDuration
-	metrics.RecordPollerDuration(controller, 150*time.Millisecond)
+	metrics.RecordPollerDuration(ns, controller, 150*time.Millisecond)
+	metrics.RecordPollerDuration(otherNs, controller, 200*time.Millisecond)
 
 	// Test RecordPollerError
-	initialErrors := testutil.ToFloat64(metrics.SlurmPollerErrors.WithLabelValues(controller))
-	metrics.RecordPollerError(controller)
-	newErrors := testutil.ToFloat64(metrics.SlurmPollerErrors.WithLabelValues(controller))
+	initialErrors := testutil.ToFloat64(metrics.SlurmPollerErrors.WithLabelValues(ns, controller))
+	metrics.RecordPollerError(ns, controller)
+	newErrors := testutil.ToFloat64(metrics.SlurmPollerErrors.WithLabelValues(ns, controller))
 	if newErrors != initialErrors+1 {
 		t.Errorf("expected error count %f, got %f", initialErrors+1, newErrors)
 	}
+	metrics.RecordPollerError(otherNs, controller)
 
 	// Test SetSlurmClientStatus
-	metrics.SetSlurmClientStatus(controller, true)
-	if val := testutil.ToFloat64(metrics.SlurmClientStatus.WithLabelValues(controller)); val != 1.0 {
+	metrics.SetSlurmClientStatus(ns, controller, true)
+	if val := testutil.ToFloat64(metrics.SlurmClientStatus.WithLabelValues(ns, controller)); val != 1.0 {
 		t.Errorf("expected client status 1.0, got %f", val)
 	}
+	metrics.SetSlurmClientStatus(otherNs, controller, true)
 
-	metrics.SetSlurmClientStatus(controller, false)
-	if val := testutil.ToFloat64(metrics.SlurmClientStatus.WithLabelValues(controller)); val != 0.0 {
+	metrics.SetSlurmClientStatus(ns, controller, false)
+	if val := testutil.ToFloat64(metrics.SlurmClientStatus.WithLabelValues(ns, controller)); val != 0.0 {
 		t.Errorf("expected client status 0.0, got %f", val)
 	}
+	if val := testutil.ToFloat64(metrics.SlurmClientStatus.WithLabelValues(otherNs, controller)); val != 1.0 {
+		t.Errorf("expected other namespace client status to remain 1.0, got %f", val)
+	}
+
+	// Test DeleteSlurmClientMetrics isolates by controller_namespace
+	metrics.DeleteSlurmClientMetrics(ns, controller)
+	if val := testutil.ToFloat64(metrics.SlurmPollerErrors.WithLabelValues(ns, controller)); val != 0.0 {
+		t.Errorf("expected deleted poller errors to reset, got %f", val)
+	}
+	if val := testutil.ToFloat64(metrics.SlurmClientStatus.WithLabelValues(otherNs, controller)); val != 1.0 {
+		t.Errorf("expected other namespace client status to remain 1.0 after deletion, got %f", val)
+	}
+	if val := testutil.ToFloat64(metrics.SlurmPollerErrors.WithLabelValues(otherNs, controller)); val != 1.0 {
+		t.Errorf("expected other namespace poller errors to remain 1.0 after deletion, got %f", val)
+	}
+	metrics.DeleteSlurmClientMetrics(otherNs, controller)
 }
 
 func TestJobMetrics(t *testing.T) {
+	ns := testNamespace
 	wm := "wm-job-test"
 	partition := "gpu-part"
 
 	// Test RecordJobDiscovered
-	initialDiscovered := testutil.ToFloat64(metrics.JobsDiscovered.WithLabelValues(wm, partition))
-	metrics.RecordJobDiscovered(wm, partition)
-	if val := testutil.ToFloat64(metrics.JobsDiscovered.WithLabelValues(wm, partition)); val != initialDiscovered+1 {
+	initialDiscovered := testutil.ToFloat64(metrics.JobsDiscovered.WithLabelValues(ns, wm, partition))
+	metrics.RecordJobDiscovered(ns, wm, partition)
+	if val := testutil.ToFloat64(metrics.JobsDiscovered.WithLabelValues(ns, wm, partition)); val != initialDiscovered+1 {
 		t.Errorf("expected discovered %f, got %f", initialDiscovered+1, val)
 	}
 
 	// Test RecordJobSync
-	initialSyncSuccess := testutil.ToFloat64(metrics.JobsSync.WithLabelValues(metrics.StatusSuccess, metrics.ReasonJobSetCreated, wm, partition))
-	metrics.RecordJobSync(metrics.StatusSuccess, metrics.ReasonJobSetCreated, wm, partition)
-	if val := testutil.ToFloat64(metrics.JobsSync.WithLabelValues(metrics.StatusSuccess, metrics.ReasonJobSetCreated, wm, partition)); val != initialSyncSuccess+1 {
+	initialSyncSuccess := testutil.ToFloat64(metrics.JobsSync.WithLabelValues(metrics.StatusSuccess, metrics.ReasonJobSetCreated, ns, wm, partition))
+	metrics.RecordJobSync(metrics.StatusSuccess, metrics.ReasonJobSetCreated, ns, wm, partition)
+	if val := testutil.ToFloat64(metrics.JobsSync.WithLabelValues(metrics.StatusSuccess, metrics.ReasonJobSetCreated, ns, wm, partition)); val != initialSyncSuccess+1 {
 		t.Errorf("expected sync success %f, got %f", initialSyncSuccess+1, val)
 	}
 
-	initialSyncError := testutil.ToFloat64(metrics.JobsSync.WithLabelValues(metrics.StatusError, metrics.ReasonTranslationError, wm, partition))
-	metrics.RecordJobSync(metrics.StatusError, metrics.ReasonTranslationError, wm, partition)
-	if val := testutil.ToFloat64(metrics.JobsSync.WithLabelValues(metrics.StatusError, metrics.ReasonTranslationError, wm, partition)); val != initialSyncError+1 {
+	initialSyncError := testutil.ToFloat64(metrics.JobsSync.WithLabelValues(metrics.StatusError, metrics.ReasonTranslationError, ns, wm, partition))
+	metrics.RecordJobSync(metrics.StatusError, metrics.ReasonTranslationError, ns, wm, partition)
+	if val := testutil.ToFloat64(metrics.JobsSync.WithLabelValues(metrics.StatusError, metrics.ReasonTranslationError, ns, wm, partition)); val != initialSyncError+1 {
 		t.Errorf("expected sync error %f, got %f", initialSyncError+1, val)
 	}
 
 	// Test RecordJobTranslationDuration
-	metrics.RecordJobTranslationDuration(wm, partition, 25*time.Millisecond)
+	metrics.RecordJobTranslationDuration(ns, wm, partition, 25*time.Millisecond)
 
 	// Test SetActiveJobs
-	metrics.SetActiveJobs(wm, partition, 5)
-	if val := testutil.ToFloat64(metrics.ActiveJobs.WithLabelValues(wm, partition)); val != 5.0 {
+	metrics.SetActiveJobs(ns, wm, partition, 5)
+	if val := testutil.ToFloat64(metrics.ActiveJobs.WithLabelValues(ns, wm, partition)); val != 5.0 {
 		t.Errorf("expected active jobs 5.0, got %f", val)
 	}
 
-	metrics.SetActiveJobs(wm, partition, 0)
-	if val := testutil.ToFloat64(metrics.ActiveJobs.WithLabelValues(wm, partition)); val != 0.0 {
+	metrics.SetActiveJobs(ns, wm, partition, 0)
+	if val := testutil.ToFloat64(metrics.ActiveJobs.WithLabelValues(ns, wm, partition)); val != 0.0 {
 		t.Errorf("expected active jobs 0.0, got %f", val)
 	}
 }
 
 func TestTerminationReasonMetrics(t *testing.T) {
+	ns := testNamespace
 	wm := "wm-term-test"
 	partition := "batch"
 
@@ -151,16 +176,16 @@ func TestTerminationReasonMetrics(t *testing.T) {
 	}
 
 	for _, reason := range reasons {
-		initial := testutil.ToFloat64(metrics.JobsSync.WithLabelValues(metrics.StatusSuccess, reason, wm, partition))
-		metrics.RecordJobSync(metrics.StatusSuccess, reason, wm, partition)
-		if val := testutil.ToFloat64(metrics.JobsSync.WithLabelValues(metrics.StatusSuccess, reason, wm, partition)); val != initial+1 {
+		initial := testutil.ToFloat64(metrics.JobsSync.WithLabelValues(metrics.StatusSuccess, reason, ns, wm, partition))
+		metrics.RecordJobSync(metrics.StatusSuccess, reason, ns, wm, partition)
+		if val := testutil.ToFloat64(metrics.JobsSync.WithLabelValues(metrics.StatusSuccess, reason, ns, wm, partition)); val != initial+1 {
 			t.Errorf("expected sync count %f for reason %s, got %f", initial+1, reason, val)
 		}
 	}
 }
 
 func TestResourceAndEventMetrics(t *testing.T) {
-	ns := "slurm"
+	ns := testNamespace
 	wm := "wm-res-test"
 
 	// Test SetActiveWorkloadMixings
@@ -180,15 +205,15 @@ func TestResourceAndEventMetrics(t *testing.T) {
 	}
 
 	// Test SetTrackedPartitions
-	metrics.SetTrackedPartitions(wm, 3)
-	if val := testutil.ToFloat64(metrics.TrackedPartitions.WithLabelValues(wm)); val != 3.0 {
+	metrics.SetTrackedPartitions(ns, wm, 3)
+	if val := testutil.ToFloat64(metrics.TrackedPartitions.WithLabelValues(ns, wm)); val != 3.0 {
 		t.Errorf("expected tracked partitions 3.0, got %f", val)
 	}
 
 	// Test RecordDroppedEvent
-	initialDropped := testutil.ToFloat64(metrics.DroppedEvents.WithLabelValues(wm))
-	metrics.RecordDroppedEvent(wm)
-	if val := testutil.ToFloat64(metrics.DroppedEvents.WithLabelValues(wm)); val != initialDropped+1 {
+	initialDropped := testutil.ToFloat64(metrics.DroppedEvents.WithLabelValues(ns, wm))
+	metrics.RecordDroppedEvent(ns, wm)
+	if val := testutil.ToFloat64(metrics.DroppedEvents.WithLabelValues(ns, wm)); val != initialDropped+1 {
 		t.Errorf("expected dropped events %f, got %f", initialDropped+1, val)
 	}
 
@@ -199,40 +224,63 @@ func TestResourceAndEventMetrics(t *testing.T) {
 	}
 
 	// Test DeleteWorkloadMixingMetrics across all workload_mixing labeled metric vectors
+	// while preserving series for identically named CRs in other namespaces.
 	otherNs := "other-slurm"
 	metrics.SetWorkloadMixingAvailable(otherNs, wm, true)
-	metrics.RecordJobDiscovered(wm, "p1")
-	metrics.RecordJobSync(metrics.StatusSuccess, metrics.ReasonJobSetCreated, wm, "p1")
-	metrics.RecordJobTranslationDuration(wm, "p1", 50*time.Millisecond)
-	metrics.SetActiveJobs(wm, "p1", 2)
+	metrics.SetTrackedPartitions(otherNs, wm, 5)
+	metrics.RecordDroppedEvent(otherNs, wm)
+	metrics.RecordJobDiscovered(otherNs, wm, "p1")
+	metrics.RecordJobSync(metrics.StatusSuccess, metrics.ReasonJobSetCreated, otherNs, wm, "p1")
+	metrics.RecordJobTranslationDuration(otherNs, wm, "p1", 50*time.Millisecond)
+	metrics.SetActiveJobs(otherNs, wm, "p1", 4)
+
+	metrics.RecordJobDiscovered(ns, wm, "p1")
+	metrics.RecordJobSync(metrics.StatusSuccess, metrics.ReasonJobSetCreated, ns, wm, "p1")
+	metrics.RecordJobTranslationDuration(ns, wm, "p1", 50*time.Millisecond)
+	metrics.SetActiveJobs(ns, wm, "p1", 2)
 
 	metrics.DeleteWorkloadMixingMetrics(ns, wm)
 
 	// After deletion, reading with label values returns new zero instances for the deleted namespace,
-	// while preserving WorkloadMixingAvailable for identically named CRs in other namespaces.
+	// while preserving metrics for identically named CRs in other namespaces.
 	if val := testutil.ToFloat64(metrics.WorkloadMixingAvailable.WithLabelValues(ns, wm)); val != 0.0 {
 		t.Errorf("expected deleted workload mixing available to reset, got %f", val)
 	}
+	if val := testutil.ToFloat64(metrics.TrackedPartitions.WithLabelValues(ns, wm)); val != 0.0 {
+		t.Errorf("expected deleted tracked partitions to reset, got %f", val)
+	}
+	if val := testutil.ToFloat64(metrics.ActiveJobs.WithLabelValues(ns, wm, "p1")); val != 0.0 {
+		t.Errorf("expected deleted active jobs to reset, got %f", val)
+	}
+	if val := testutil.ToFloat64(metrics.DroppedEvents.WithLabelValues(ns, wm)); val != 0.0 {
+		t.Errorf("expected deleted dropped events to reset, got %f", val)
+	}
+	if val := testutil.ToFloat64(metrics.JobsDiscovered.WithLabelValues(ns, wm, "p1")); val != 0.0 {
+		t.Errorf("expected deleted jobs discovered to reset, got %f", val)
+	}
+	if val := testutil.ToFloat64(metrics.JobsSync.WithLabelValues(metrics.StatusSuccess, metrics.ReasonJobSetCreated, ns, wm, "p1")); val != 0.0 {
+		t.Errorf("expected deleted jobs sync to reset, got %f", val)
+	}
+
 	if val := testutil.ToFloat64(metrics.WorkloadMixingAvailable.WithLabelValues(otherNs, wm)); val != 1.0 {
 		t.Errorf("expected other namespace workload mixing available to remain 1.0, got %f", val)
 	}
+	if val := testutil.ToFloat64(metrics.TrackedPartitions.WithLabelValues(otherNs, wm)); val != 5.0 {
+		t.Errorf("expected other namespace tracked partitions to remain 5.0, got %f", val)
+	}
+	if val := testutil.ToFloat64(metrics.ActiveJobs.WithLabelValues(otherNs, wm, "p1")); val != 4.0 {
+		t.Errorf("expected other namespace active jobs to remain 4.0, got %f", val)
+	}
+	if val := testutil.ToFloat64(metrics.DroppedEvents.WithLabelValues(otherNs, wm)); val != 1.0 {
+		t.Errorf("expected other namespace dropped events to remain 1.0, got %f", val)
+	}
+	if val := testutil.ToFloat64(metrics.JobsDiscovered.WithLabelValues(otherNs, wm, "p1")); val != 1.0 {
+		t.Errorf("expected other namespace jobs discovered to remain 1.0, got %f", val)
+	}
+	if val := testutil.ToFloat64(metrics.JobsSync.WithLabelValues(metrics.StatusSuccess, metrics.ReasonJobSetCreated, otherNs, wm, "p1")); val != 1.0 {
+		t.Errorf("expected other namespace jobs sync to remain 1.0, got %f", val)
+	}
 	metrics.DeleteWorkloadMixingMetrics(otherNs, wm)
-
-	if val := testutil.ToFloat64(metrics.TrackedPartitions.WithLabelValues(wm)); val != 0.0 {
-		t.Errorf("expected deleted tracked partitions to reset, got %f", val)
-	}
-	if val := testutil.ToFloat64(metrics.ActiveJobs.WithLabelValues(wm, "p1")); val != 0.0 {
-		t.Errorf("expected deleted active jobs to reset, got %f", val)
-	}
-	if val := testutil.ToFloat64(metrics.DroppedEvents.WithLabelValues(wm)); val != 0.0 {
-		t.Errorf("expected deleted dropped events to reset, got %f", val)
-	}
-	if val := testutil.ToFloat64(metrics.JobsDiscovered.WithLabelValues(wm, "p1")); val != 0.0 {
-		t.Errorf("expected deleted jobs discovered to reset, got %f", val)
-	}
-	if val := testutil.ToFloat64(metrics.JobsSync.WithLabelValues(metrics.StatusSuccess, metrics.ReasonJobSetCreated, wm, "p1")); val != 0.0 {
-		t.Errorf("expected deleted jobs sync to reset, got %f", val)
-	}
 }
 
 func TestMetricsHTTPExposition(t *testing.T) {
@@ -242,17 +290,17 @@ func TestMetricsHTTPExposition(t *testing.T) {
 	wm := "wm-http-test"
 	partition := "batch-test"
 
-	metrics.RecordPollerDuration(controller, 120*time.Millisecond)
-	metrics.RecordPollerError(controller)
-	metrics.SetSlurmClientStatus(controller, true)
-	metrics.RecordJobDiscovered(wm, partition)
-	metrics.RecordJobSync(metrics.StatusSuccess, metrics.ReasonJobSetCreated, wm, partition)
-	metrics.RecordJobTranslationDuration(wm, partition, 45*time.Millisecond)
-	metrics.SetActiveJobs(wm, partition, 1)
+	metrics.RecordPollerDuration(ns, controller, 120*time.Millisecond)
+	metrics.RecordPollerError(ns, controller)
+	metrics.SetSlurmClientStatus(ns, controller, true)
+	metrics.RecordJobDiscovered(ns, wm, partition)
+	metrics.RecordJobSync(metrics.StatusSuccess, metrics.ReasonJobSetCreated, ns, wm, partition)
+	metrics.RecordJobTranslationDuration(ns, wm, partition, 45*time.Millisecond)
+	metrics.SetActiveJobs(ns, wm, partition, 1)
 	metrics.SetActiveWorkloadMixings(3)
 	metrics.SetWorkloadMixingAvailable(ns, wm, true)
-	metrics.SetTrackedPartitions(wm, 2)
-	metrics.RecordDroppedEvent(wm)
+	metrics.SetTrackedPartitions(ns, wm, 2)
+	metrics.RecordDroppedEvent(ns, wm)
 	metrics.SetEventsQueueDepth(16)
 
 	// Create test HTTP server serving Prometheus metrics via promhttp handler
@@ -321,7 +369,10 @@ func TestMetricsHTTPExposition(t *testing.T) {
 	// Assert specific parsed metric values and labels on the metric families
 	assertGaugeValue(t, metricFamilies["k8s_bridge_active_workload_mixings"], 3.0, nil)
 	assertGaugeValue(t, metricFamilies["k8s_bridge_events_queue_depth"], 16.0, nil)
-	assertGaugeValue(t, metricFamilies["k8s_bridge_slurm_client_status"], 1.0, map[string]string{labelController: controller})
+	assertGaugeValue(t, metricFamilies["k8s_bridge_slurm_client_status"], 1.0, map[string]string{
+		labelControllerNamespace: ns,
+		labelController:          controller,
+	})
 	assertGaugeValue(t, metricFamilies["k8s_bridge_workload_mixing_available"], 1.0, map[string]string{
 		labelWorkloadMixingNamespace: ns,
 		labelWorkloadMixing:          wm,
@@ -330,16 +381,34 @@ func TestMetricsHTTPExposition(t *testing.T) {
 	if !strings.Contains(bodyStr, expectedAvailLine) {
 		t.Errorf("expected exposition output to contain %q, got:\n%s", expectedAvailLine, bodyStr)
 	}
-	assertGaugeValue(t, metricFamilies["k8s_bridge_tracked_partitions"], 2.0, map[string]string{labelWorkloadMixing: wm})
-	assertCounterValue(t, metricFamilies["k8s_bridge_jobs_discovered_total"], 1.0, map[string]string{
-		labelWorkloadMixing: wm,
-		labelPartition:      partition,
+	assertGaugeValue(t, metricFamilies["k8s_bridge_tracked_partitions"], 2.0, map[string]string{
+		labelWorkloadMixingNamespace: ns,
+		labelWorkloadMixing:          wm,
 	})
-	assertCounterValue(t, metricFamilies["k8s_bridge_jobs_sync_total"], 1.0, map[string]string{
-		labelStatus:         metrics.StatusSuccess,
-		labelReason:         metrics.ReasonJobSetCreated,
-		labelWorkloadMixing: wm,
-		labelPartition:      partition,
+	assertCounterAtLeastOne(t, metricFamilies["k8s_bridge_jobs_discovered_total"], map[string]string{
+		labelWorkloadMixingNamespace: ns,
+		labelWorkloadMixing:          wm,
+		labelPartition:               partition,
+	})
+	assertCounterAtLeastOne(t, metricFamilies["k8s_bridge_jobs_sync_total"], map[string]string{
+		labelStatus:                  metrics.StatusSuccess,
+		labelReason:                  metrics.ReasonJobSetCreated,
+		labelWorkloadMixingNamespace: ns,
+		labelWorkloadMixing:          wm,
+		labelPartition:               partition,
+	})
+	assertGaugeValue(t, metricFamilies["k8s_bridge_active_jobs"], 1.0, map[string]string{
+		labelWorkloadMixingNamespace: ns,
+		labelWorkloadMixing:          wm,
+		labelPartition:               partition,
+	})
+	assertCounterAtLeastOne(t, metricFamilies["k8s_bridge_dropped_events_total"], map[string]string{
+		labelWorkloadMixingNamespace: ns,
+		labelWorkloadMixing:          wm,
+	})
+	assertCounterAtLeastOne(t, metricFamilies["k8s_bridge_slurm_poller_errors_total"], map[string]string{
+		labelControllerNamespace: ns,
+		labelController:          controller,
 	})
 }
 
@@ -360,7 +429,7 @@ func assertGaugeValue(t *testing.T, mf *dto.MetricFamily, expected float64, labe
 	t.Errorf("metric %s matching labels %v not found", mf.GetName(), labels)
 }
 
-func assertCounterValue(t *testing.T, mf *dto.MetricFamily, minExpected float64, labels map[string]string) {
+func assertCounterAtLeastOne(t *testing.T, mf *dto.MetricFamily, labels map[string]string) {
 	t.Helper()
 	if mf == nil || len(mf.GetMetric()) == 0 {
 		t.Errorf("missing metric data")
@@ -368,8 +437,8 @@ func assertCounterValue(t *testing.T, mf *dto.MetricFamily, minExpected float64,
 	}
 	for _, m := range mf.GetMetric() {
 		if matchesLabels(m, labels) {
-			if val := m.GetCounter().GetValue(); val < minExpected {
-				t.Errorf("expected %s counter >= %f, got %f", mf.GetName(), minExpected, val)
+			if val := m.GetCounter().GetValue(); val < 1.0 {
+				t.Errorf("expected %s counter >= 1.0, got %f", mf.GetName(), val)
 			}
 			return
 		}
@@ -441,14 +510,15 @@ func TestMetricsSecureAuthSimulation(t *testing.T) {
 }
 
 func TestCardinalitySafety(t *testing.T) {
+	ns := testNamespace
 	wm := "wm-cardinality"
 	partition := "batch"
 
 	// Simulate 10,000 job updates with fixed label sets
 	for range 10000 {
-		metrics.RecordJobDiscovered(wm, partition)
-		metrics.RecordJobSync(metrics.StatusSuccess, metrics.ReasonJobSetCreated, wm, partition)
-		metrics.RecordJobSync(metrics.StatusSuccess, metrics.ReasonJobSetCompleted, wm, partition)
+		metrics.RecordJobDiscovered(ns, wm, partition)
+		metrics.RecordJobSync(metrics.StatusSuccess, metrics.ReasonJobSetCreated, ns, wm, partition)
+		metrics.RecordJobSync(metrics.StatusSuccess, metrics.ReasonJobSetCompleted, ns, wm, partition)
 	}
 
 	// Verify that the number of series collected for JobsSync with this wm is bounded

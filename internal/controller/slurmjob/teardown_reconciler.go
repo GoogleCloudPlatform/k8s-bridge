@@ -181,7 +181,7 @@ func (r *JobTeardownReconciler) handleTeardown(ctx context.Context, ev slurmtype
 	}
 
 	// Record job sync metric
-	metrics.RecordJobSync(metrics.StatusSuccess, ev.Reason, ev.WorkloadMixing.Name, partition)
+	metrics.RecordJobSync(metrics.StatusSuccess, ev.Reason, ev.WorkloadMixing.Namespace, ev.WorkloadMixing.Name, partition)
 
 	// Update active jobs gauge
 	if wm != nil && partition != "" {
@@ -189,7 +189,7 @@ func (r *JobTeardownReconciler) handleTeardown(ctx context.Context, ev slurmtype
 		if err != nil {
 			logger.Error(err, "Failed to count active JobSets for metric", "partition", partition)
 		} else {
-			metrics.SetActiveJobs(wm.Name, partition, count)
+			metrics.SetActiveJobs(wm.Namespace, wm.Name, partition, count)
 		}
 	}
 
