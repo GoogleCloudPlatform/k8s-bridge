@@ -18,6 +18,8 @@ package rules
 
 import (
 	"context"
+	"fmt"
+	"strings"
 
 	"sigs.k8s.io/controller-runtime/pkg/builder"
 	"sigs.k8s.io/controller-runtime/pkg/client"
@@ -105,4 +107,20 @@ func SpecOrExistencePredicate() predicate.Predicate {
 			return false
 		},
 	}
+}
+
+const (
+	resourceStateNotFound     = "not found"
+	resourceStateBeingDeleted = "is being deleted"
+)
+
+func formatResourcePartitionsFailure(kind, name, state string, partitions []string) string {
+	if len(partitions) == 1 {
+		return fmt.Sprintf("%s %q %s (partition: %q)", kind, name, state, partitions[0])
+	}
+	quoted := make([]string, len(partitions))
+	for i, p := range partitions {
+		quoted[i] = fmt.Sprintf("%q", p)
+	}
+	return fmt.Sprintf("%s %q %s (partitions: %s)", kind, name, state, strings.Join(quoted, ", "))
 }
