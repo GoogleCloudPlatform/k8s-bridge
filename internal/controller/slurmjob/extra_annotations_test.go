@@ -301,8 +301,11 @@ func TestTranslateSlurmJobToJobSet_ExtraAnnotations(t *testing.T) {
 			if diff := cmp.Diff(tc.wantAnnotations, got); diff != "" {
 				t.Errorf("PodTemplate annotations mismatch (-want +got):\n%s", diff)
 			}
-			if js.Annotations != nil {
-				t.Errorf("JobSet annotations = %v, want none", js.Annotations)
+			wantJSAnnotations := map[string]string{
+				wantAnnotationSlurmController: testSlurmName,
+			}
+			if diff := cmp.Diff(wantJSAnnotations, js.Annotations); diff != "" {
+				t.Errorf("JobSet annotations mismatch (-want +got):\n%s", diff)
 			}
 		})
 	}

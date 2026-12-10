@@ -22,6 +22,7 @@ import (
 	"slices"
 	"testing"
 
+	corev1 "k8s.io/api/core/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/apimachinery/pkg/types"
@@ -31,8 +32,12 @@ import (
 	"sigs.k8s.io/controller-runtime/pkg/client/interceptor"
 	jobsetv1alpha2 "sigs.k8s.io/jobset/api/jobset/v1alpha2"
 
+	k8sbridgev1alpha1 "github.com/GoogleCloudPlatform/k8s-bridge/api/v1alpha1"
+	"github.com/GoogleCloudPlatform/k8s-bridge/internal/clientmap"
 	"github.com/GoogleCloudPlatform/k8s-bridge/internal/metrics"
+	"github.com/GoogleCloudPlatform/k8s-bridge/test/utils"
 	slurmapi "github.com/SlinkyProject/slurm-client/api/v0044"
+	slurmclient "github.com/SlinkyProject/slurm-client/pkg/client"
 	slurmclienttypes "github.com/SlinkyProject/slurm-client/pkg/types"
 	slinkyv1beta1 "github.com/SlinkyProject/slurm-operator/api/v1beta1"
 )
@@ -549,6 +554,137 @@ func TestClassifyTerminalSlurmState(t *testing.T) {
 			}
 			if gotHas := hasTerminalSlurmState(tt.job); gotHas != tt.wantTerminal {
 				t.Errorf("hasTerminalSlurmState() = %v, want %v", gotHas, tt.wantTerminal)
+			}
+		})
+	}
+}
+
+func TestResolveSlurmClientForJobSet(t *testing.T) {
+	const (
+		origCtrl = "controller-orig"
+		newCtrl  = "controller-new"
+		origUID  = types.UID("wm-uid-orig")
+		newUID   = types.UID("wm-uid-new")
+	)
+
+	origClient := &utils.SlurmClient{}
+	newClient := &utils.SlurmClient{}
+
+	makeWM := func(uid types.UID, ctrlName string) *k8sbridgev1alpha1.WorkloadMixing {
+		return &k8sbridgev1alpha1.WorkloadMixing{
+			ObjectMeta: metav1.ObjectMeta{
+				Name:      reconWmName,
+				Namespace: testNamespace,
+				UID:       uid,
+			},
+			Spec: k8sbridgev1alpha1.WorkloadMixingSpec{
+				ControllerRef: corev1.LocalObjectReference{Name: ctrlName},
+			},
+		}
+	}
+
+	makeJS := func(ctrlAnnotation string, ownerUID types.UID) *jobsetv1alpha2.JobSet {
+		b := newTestJobSet(testJobSet101Name).withNamespace(testNamespace)
+		if ctrlAnnotation != "" {
+			b.withAnnotations(map[string]string{AnnotationSlurmController: ctrlAnnotation})
+		}
+		if ownerUID != "" {
+			b.withOwnerReference(metav1.OwnerReference{
+				Kind: KindWorkloadMixing,
+				Name: reconWmName,
+				UID:  ownerUID,
+			})
+		}
+		return b.build()
+	}
+
+	tests := []struct {
+		name        string
+		js          *jobsetv1alpha2.JobSet
+		wm          *k8sbridgev1alpha1.WorkloadMixing
+		controllers []string
+		registered  map[string]slurmclient.Client
+		wantClient  slurmclient.Client
+		wantErrIs   error
+	}{
+		{
+			name:       "uses JobSet annotation when WorkloadMixing is nil",
+			js:         makeJS(origCtrl, origUID),
+			wm:         nil,
+			registered: map[string]slurmclient.Client{origCtrl: origClient},
+			wantClient: origClient,
+		},
+		{
+			name:       "prefers JobSet annotation over recreated WorkloadMixing pointing to another controller",
+			js:         makeJS(origCtrl, origUID),
+			wm:         makeWM(newUID, newCtrl),
+			registered: map[string]slurmclient.Client{origCtrl: origClient, newCtrl: newClient},
+			wantClient: origClient,
+		},
+		{
+			name:       "falls back to owned WorkloadMixing for pre-upgrade JobSet without annotation",
+			js:         makeJS("", origUID),
+			wm:         makeWM(origUID, origCtrl),
+			registered: map[string]slurmclient.Client{origCtrl: origClient},
+			wantClient: origClient,
+		},
+		{
+			name:       "returns nil without error for pre-upgrade JobSet when WorkloadMixing is nil",
+			js:         makeJS("", origUID),
+			wm:         nil,
+			registered: map[string]slurmclient.Client{origCtrl: origClient},
+			wantClient: nil,
+		},
+		{
+			name:       "returns nil without error for pre-upgrade JobSet when WorkloadMixing UID mismatches",
+			js:         makeJS("", origUID),
+			wm:         makeWM(newUID, newCtrl),
+			registered: map[string]slurmclient.Client{newCtrl: newClient},
+			wantClient: nil,
+		},
+		{
+			name:        "returns errSlurmClientNotReady when annotated Controller CR exists but client is missing",
+			js:          makeJS(origCtrl, origUID),
+			wm:          nil,
+			controllers: []string{origCtrl},
+			wantErrIs:   errSlurmClientNotReady,
+		},
+		{
+			name:       "returns nil without error when annotated Controller CR is gone",
+			js:         makeJS(origCtrl, origUID),
+			wm:         nil,
+			wantClient: nil,
+		},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			scheme := runtime.NewScheme()
+			_ = slinkyv1beta1.AddToScheme(scheme)
+			var objs []client.Object
+			for _, name := range tc.controllers {
+				objs = append(objs, &slinkyv1beta1.Controller{
+					ObjectMeta: metav1.ObjectMeta{Name: name, Namespace: testNamespace},
+				})
+			}
+			c := fake.NewClientBuilder().WithScheme(scheme).WithObjects(objs...).Build()
+			cm := clientmap.NewClientMap()
+			for name, cli := range tc.registered {
+				cm.Add(t.Context(), types.NamespacedName{Namespace: testNamespace, Name: name}, cli)
+			}
+
+			got, err := resolveSlurmClientForJobSet(t.Context(), c, cm, tc.js, tc.wm)
+			if tc.wantErrIs != nil {
+				if !errors.Is(err, tc.wantErrIs) {
+					t.Fatalf("resolveSlurmClientForJobSet() error = %v, want errors.Is(_, %v)", err, tc.wantErrIs)
+				}
+				return
+			}
+			if err != nil {
+				t.Fatalf("resolveSlurmClientForJobSet() unexpected error: %v", err)
+			}
+			if got != tc.wantClient {
+				t.Errorf("resolveSlurmClientForJobSet() client = %p, want %p", got, tc.wantClient)
 			}
 		})
 	}
