@@ -20,7 +20,10 @@ package e2e
 
 import (
 	"fmt"
+	"os"
 	"os/exec"
+	"path/filepath"
+	"strings"
 	"time"
 
 	. "github.com/onsi/ginkgo/v2"
@@ -342,6 +345,108 @@ var _ = Describe("Manager", func() {
 				WithState("RUNNING").
 				WithNodeList(nodeNameA).
 				Verify()
+		})
+
+		It("should hold Slurm job while referenced LocalQueue is missing and admit it once created", func() {
+			const (
+				wmName    = "workloadmixing-template"
+				queueName = "deferred-e2e-queue"
+			)
+
+			By("ensuring no leftover deferred LocalQueue exists")
+			preCleanLQCmd := exec.Command("kubectl", "delete", "localqueue", queueName,
+				"-n", slurmNamespace, "--ignore-not-found", "--wait=true")
+			_, err := utils.Run(preCleanLQCmd)
+			Expect(err).NotTo(HaveOccurred())
+
+			By("applying WorkloadMixing referencing a missing LocalQueue")
+			projectDir, err := utils.GetProjectDir()
+			Expect(err).NotTo(HaveOccurred())
+			templateBytes, err := os.ReadFile(
+				filepath.Join(projectDir, "test/e2e/testdata/workloadmixing_template.yaml"),
+			)
+			Expect(err).NotTo(HaveOccurred())
+
+			origManifest := string(templateBytes)
+			manifest := strings.Replace(origManifest, "localQueue: test-local-queue", "localQueue: "+queueName, 1)
+			Expect(manifest).NotTo(Equal(origManifest), "expected template to reference test-local-queue")
+
+			applyWMCmd := exec.Command("kubectl", "apply", "--server-side", "--force-conflicts", "-f", "-")
+			applyWMCmd.Stdin = strings.NewReader(manifest)
+			_, err = utils.Run(applyWMCmd)
+			Expect(err).NotTo(HaveOccurred())
+
+			DeferCleanup(func() {
+				delWMCmd := exec.Command("kubectl", "delete", "workloadmixing", wmName,
+					"-n", slurmNamespace, "--ignore-not-found")
+				if _, delErr := utils.Run(delWMCmd); delErr != nil {
+					utils.WarnError(delErr)
+				}
+
+				delLQCmd := exec.Command("kubectl", "delete", "localqueue", queueName,
+					"-n", slurmNamespace, "--ignore-not-found")
+				if _, delErr := utils.Run(delLQCmd); delErr != nil {
+					utils.WarnError(delErr)
+				}
+			})
+
+			expectAvailableStatus := func(expected string) {
+				Eventually(func(g Gomega) {
+					cmd := exec.Command("kubectl", "get", "workloadmixing", wmName, "-n", slurmNamespace,
+						"-o", "jsonpath={.status.conditions[?(@.type=='Available')].status}:"+
+							"{.status.conditions[?(@.type=='Available')].reason}")
+					output, runErr := utils.Run(cmd)
+					g.Expect(runErr).NotTo(HaveOccurred())
+					g.Expect(output).To(Equal(expected))
+				}, 2*time.Minute, time.Second).Should(Succeed())
+			}
+
+			By("verifying WorkloadMixing reports Available=False with Reason=LocalQueueNotFound")
+			expectAvailableStatus("False:LocalQueueNotFound")
+
+			By("submitting a Slurm batch job while WorkloadMixing is unavailable")
+			jobID := utils.NewBatchJobBuilder(slurmNamespace).
+				WithPartition(defaultSlurmPartition).
+				WithCpusPerTask(1).
+				WithWrap("echo E2E_GATE_RELEASED").
+				Submit()
+			jobSetName := fmt.Sprintf("slurm-job-%s", jobID)
+			nodeName := fmt.Sprintf("%s-slurmd-0-0", jobSetName)
+
+			By("verifying the job stays held with auto-hold marker and no JobSet is created")
+			Consistently(func(g Gomega) {
+				js, queryErr := utils.QuerySlurmJobState(slurmNamespace, jobID)
+				g.Expect(queryErr).NotTo(HaveOccurred())
+				g.Expect(js.JobState).To(Equal("PENDING"))
+				g.Expect(js.Reason).To(Equal("JobHeldUser"))
+				g.Expect(js.Comment).To(ContainSubstring(slurmjob.AutoHoldMarker))
+
+				uid, uidErr := utils.JobSetUID(jobSetName, slurmNamespace)
+				g.Expect(uidErr).NotTo(HaveOccurred())
+				g.Expect(uid).To(BeEmpty())
+			}, 3*utils.E2EPollInterval, time.Second).Should(Succeed())
+
+			By("creating the missing LocalQueue in slurm namespace")
+			lqManifest := fmt.Sprintf(`apiVersion: kueue.x-k8s.io/v1beta2
+kind: LocalQueue
+metadata:
+  name: %s
+  namespace: %s
+spec:
+  clusterQueue: cluster-queue
+`, queueName, slurmNamespace)
+			applyLQCmd := exec.Command("kubectl", "apply", "-f", "-")
+			applyLQCmd.Stdin = strings.NewReader(lqManifest)
+			_, err = utils.Run(applyLQCmd)
+			Expect(err).NotTo(HaveOccurred())
+
+			By("verifying WorkloadMixing transitions to Available=True with Reason=Reconciled")
+			expectAvailableStatus("True:Reconciled")
+
+			By("verifying the previously held Slurm job completes and tears down cleanly")
+			utils.WaitForSlurmJobCompletion(slurmNamespace, jobID, 3*time.Minute)
+			utils.VerifyJobSetNotFound(jobSetName, slurmNamespace)
+			utils.VerifySlurmNodeNotFound(slurmNamespace, nodeName, 2*time.Minute)
 		})
 	})
 

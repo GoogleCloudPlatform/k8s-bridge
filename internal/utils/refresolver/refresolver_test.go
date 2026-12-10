@@ -18,12 +18,17 @@ package refresolver
 
 import (
 	"context"
+	"errors"
 	"testing"
 
 	corev1 "k8s.io/api/core/v1"
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime"
+	"k8s.io/apimachinery/pkg/runtime/schema"
+	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/client/fake"
+	"sigs.k8s.io/controller-runtime/pkg/client/interceptor"
 )
 
 func TestRefResolver_GetSecret(t *testing.T) {
@@ -66,6 +71,91 @@ func TestRefResolver_GetSecret(t *testing.T) {
 		_, err := resolver.GetSecret(ctx, ref, secretNamespace)
 		if err == nil {
 			t.Fatal("expected error, got nil")
+		}
+	})
+}
+
+func TestRefResolver_GetLocalQueueMeta(t *testing.T) {
+	const (
+		queueName = "test-queue"
+		queueNS   = "slurm"
+	)
+
+	expectedGVK := schema.GroupVersionKind{
+		Group:   "kueue.x-k8s.io",
+		Version: "v1beta2",
+		Kind:    "LocalQueue",
+	}
+	if LocalQueueGVK != expectedGVK {
+		t.Fatalf("expected LocalQueueGVK %v, got %v", expectedGVK, LocalQueueGVK)
+	}
+
+	scheme := runtime.NewScheme()
+	if err := metav1.AddMetaToScheme(scheme); err != nil {
+		t.Fatalf("failed to add meta v1 to scheme: %v", err)
+	}
+
+	existingLQ := NewLocalQueueMeta()
+	existingLQ.Name = queueName
+	existingLQ.Namespace = queueNS
+
+	fakeClient := fake.NewClientBuilder().WithScheme(scheme).WithObjects(existingLQ).Build()
+	resolver := New(fakeClient)
+	ctx := context.Background()
+
+	t.Run("found", func(t *testing.T) {
+		got, err := resolver.GetLocalQueueMeta(ctx, queueNS, queueName)
+		if err != nil {
+			t.Fatalf("unexpected error: %v", err)
+		}
+		if got == nil {
+			t.Fatal("expected non-nil metadata, got nil")
+		}
+		if got.Name != queueName {
+			t.Errorf("expected name %q, got %q", queueName, got.Name)
+		}
+		if got.Namespace != queueNS {
+			t.Errorf("expected namespace %q, got %q", queueNS, got.Namespace)
+		}
+		if got.GroupVersionKind() != LocalQueueGVK {
+			t.Errorf("expected GVK %v, got %v", LocalQueueGVK, got.GroupVersionKind())
+		}
+	})
+
+	t.Run("not found", func(t *testing.T) {
+		got, err := resolver.GetLocalQueueMeta(ctx, queueNS, "missing-queue")
+		if got != nil {
+			t.Errorf("expected nil metadata, got %+v", got)
+		}
+		if !apierrors.IsNotFound(err) {
+			t.Fatalf("expected NotFound error, got %v", err)
+		}
+	})
+
+	t.Run("different namespace", func(t *testing.T) {
+		got, err := resolver.GetLocalQueueMeta(ctx, "other-ns", queueName)
+		if got != nil {
+			t.Errorf("expected nil metadata, got %+v", got)
+		}
+		if !apierrors.IsNotFound(err) {
+			t.Fatalf("expected NotFound error, got %v", err)
+		}
+	})
+
+	t.Run("transient Get error", func(t *testing.T) {
+		expectedErr := errors.New("apiserver timeout")
+		errClient := fake.NewClientBuilder().WithScheme(scheme).WithInterceptorFuncs(interceptor.Funcs{
+			Get: func(_ context.Context, _ client.WithWatch, _ client.ObjectKey, _ client.Object, _ ...client.GetOption) error {
+				return expectedErr
+			},
+		}).Build()
+
+		got, err := New(errClient).GetLocalQueueMeta(ctx, queueNS, queueName)
+		if got != nil {
+			t.Errorf("expected nil metadata on error, got %+v", got)
+		}
+		if !errors.Is(err, expectedErr) {
+			t.Fatalf("expected error %v, got %v", expectedErr, err)
 		}
 	})
 }

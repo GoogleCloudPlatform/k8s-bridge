@@ -30,6 +30,8 @@ import (
 	"k8s.io/apimachinery/pkg/api/meta"
 	"k8s.io/apimachinery/pkg/api/resource"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
+	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/apimachinery/pkg/types"
 	"k8s.io/client-go/tools/record"
 	"k8s.io/utils/ptr"
@@ -45,6 +47,7 @@ import (
 	"github.com/GoogleCloudPlatform/k8s-bridge/internal/controller/slurmjob"
 	"github.com/GoogleCloudPlatform/k8s-bridge/internal/controller/workloadmixing/rules"
 	"github.com/GoogleCloudPlatform/k8s-bridge/internal/metrics"
+	"github.com/GoogleCloudPlatform/k8s-bridge/internal/utils/refresolver"
 	slinkyv1beta1 "github.com/SlinkyProject/slurm-operator/api/v1beta1"
 	"github.com/prometheus/client_golang/prometheus"
 	"github.com/prometheus/client_golang/prometheus/testutil"
@@ -59,6 +62,14 @@ type staticRule struct {
 
 func (s staticRule) Validate(_ context.Context, _ client.Reader, _ *k8sbridgev1alpha1.WorkloadMixing) (*rules.ValidationFailure, error) {
 	return s.failure, s.err
+}
+
+func newUnstructuredLocalQueue(namespace, name string) *unstructured.Unstructured {
+	lq := &unstructured.Unstructured{}
+	lq.SetGroupVersionKind(refresolver.LocalQueueGVK)
+	lq.SetNamespace(namespace)
+	lq.SetName(name)
+	return lq
 }
 
 func lookupWorkloadMixingAvailableGauge(namespace, name string) (float64, bool) {
@@ -678,6 +689,7 @@ var _ = Describe("WorkloadMixing Controller", func() {
 						},
 					}
 					Expect(k8sClient.Create(ctx, restapiCR)).To(Succeed())
+					Expect(k8sClient.Create(ctx, newUnstructuredLocalQueue(resourceNamespace, resourceNamespace))).To(Succeed())
 
 					resource := &k8sbridgev1alpha1.WorkloadMixing{
 						ObjectMeta: metav1.ObjectMeta{
@@ -708,7 +720,10 @@ var _ = Describe("WorkloadMixing Controller", func() {
 					}
 					Expect(k8sClient.Create(ctx, resource)).To(Succeed())
 				},
-				teardown: deleteCR,
+				teardown: func(ctx context.Context) {
+					deleteCR(ctx)
+					_ = client.IgnoreNotFound(k8sClient.Delete(ctx, newUnstructuredLocalQueue(resourceNamespace, resourceNamespace)))
+				},
 				getRecorder: func() record.EventRecorder {
 					return record.NewFakeRecorder(10)
 				},
@@ -797,6 +812,53 @@ var _ = Describe("WorkloadMixing Controller", func() {
 			}
 			mapper := r.enqueueMatchingWMs(rules.SlurmRestAPIRule{}.Watch().Matches)
 			reqs := mapper(ctx, restAPIObj)
+			Expect(reqs).To(HaveLen(1))
+			Expect(reqs[0].NamespacedName).To(Equal(types.NamespacedName{Namespace: resourceNamespace, Name: wmTestName}))
+		})
+
+		It("should map LocalQueue metadata events to matching WorkloadMixing reconcile requests via LocalQueueRule", func() {
+			wmMatching := &k8sbridgev1alpha1.WorkloadMixing{
+				ObjectMeta: metav1.ObjectMeta{
+					Name:      wmTestName,
+					Namespace: resourceNamespace,
+				},
+				Spec: k8sbridgev1alpha1.WorkloadMixingSpec{
+					PartitionsMapping: []k8sbridgev1alpha1.PartitionMapping{
+						{Partition: "p1", LocalQueue: "q1"},
+					},
+				},
+			}
+			wmOtherQueue := &k8sbridgev1alpha1.WorkloadMixing{
+				ObjectMeta: metav1.ObjectMeta{
+					Name:      "wm-other-queue",
+					Namespace: resourceNamespace,
+				},
+				Spec: k8sbridgev1alpha1.WorkloadMixingSpec{
+					PartitionsMapping: []k8sbridgev1alpha1.PartitionMapping{
+						{Partition: "p2", LocalQueue: "q2"},
+					},
+				},
+			}
+			wmOtherNS := &k8sbridgev1alpha1.WorkloadMixing{
+				ObjectMeta: metav1.ObjectMeta{
+					Name:      wmTestName,
+					Namespace: "secondary-ns",
+				},
+				Spec: k8sbridgev1alpha1.WorkloadMixingSpec{
+					PartitionsMapping: []k8sbridgev1alpha1.PartitionMapping{
+						{Partition: "p1", LocalQueue: "q1"},
+					},
+				},
+			}
+			fakeClient := fake.NewClientBuilder().WithScheme(k8sClient.Scheme()).WithObjects(wmMatching, wmOtherQueue, wmOtherNS).Build()
+			r := &WorkloadMixingReconciler{Client: fakeClient, Scheme: k8sClient.Scheme()}
+
+			lqMeta := refresolver.NewLocalQueueMeta()
+			lqMeta.Namespace = resourceNamespace
+			lqMeta.Name = "q1"
+
+			mapper := r.enqueueMatchingWMs(rules.LocalQueueRule{}.Watch().Matches)
+			reqs := mapper(ctx, lqMeta)
 			Expect(reqs).To(HaveLen(1))
 			Expect(reqs[0].NamespacedName).To(Equal(types.NamespacedName{Namespace: resourceNamespace, Name: wmTestName}))
 		})
@@ -930,12 +992,22 @@ var _ = Describe("WorkloadMixing Controller", func() {
 				},
 			}
 
+			fakeScheme := runtime.NewScheme()
+			Expect(k8sbridgev1alpha1.AddToScheme(fakeScheme)).To(Succeed())
+			Expect(slinkyv1beta1.AddToScheme(fakeScheme)).To(Succeed())
+			Expect(jobsetv1alpha2.AddToScheme(fakeScheme)).To(Succeed())
+			Expect(metav1.AddMetaToScheme(fakeScheme)).To(Succeed())
+
+			otherNsLQ := refresolver.NewLocalQueueMeta()
+			otherNsLQ.Namespace = otherNamespace
+			otherNsLQ.Name = "q1"
+
 			fakeClient := fake.NewClientBuilder().
-				WithScheme(k8sClient.Scheme()).
+				WithScheme(fakeScheme).
 				WithStatusSubresource(&k8sbridgev1alpha1.WorkloadMixing{}).
-				WithObjects(wm1, wm1OtherNs, otherNsCtrl, otherNsRestAPI, wm2, js1).
+				WithObjects(wm1, wm1OtherNs, otherNsCtrl, otherNsRestAPI, otherNsLQ, wm2, js1).
 				Build()
-			r := &WorkloadMixingReconciler{Client: fakeClient, Scheme: k8sClient.Scheme()}
+			r := &WorkloadMixingReconciler{Client: fakeClient, Scheme: fakeScheme}
 
 			metrics.DeleteWorkloadMixingMetrics(resourceNamespace, wmMetrics1)
 			metrics.DeleteWorkloadMixingMetrics(otherNamespace, wmMetrics1)
@@ -1024,8 +1096,10 @@ var _ = Describe("WorkloadMixing Controller", func() {
 					ControllerRef: corev1.LocalObjectReference{Name: testSlurmClusterName},
 				},
 			}
+			conflictLQ := newUnstructuredLocalQueue(conflictNS, "q1")
 			Expect(k8sClient.Create(ctx, controllerCR)).To(Succeed())
 			Expect(k8sClient.Create(ctx, restapiCR)).To(Succeed())
+			Expect(k8sClient.Create(ctx, conflictLQ)).To(Succeed())
 
 			DeferCleanup(func() {
 				for _, name := range []string{wmOlderName, wmSecondName, wmThirdName} {
@@ -1033,6 +1107,7 @@ var _ = Describe("WorkloadMixing Controller", func() {
 					Expect(client.IgnoreNotFound(k8sClient.Delete(ctx, wm))).To(Succeed())
 					metrics.DeleteWorkloadMixingMetrics(conflictNS, name)
 				}
+				Expect(client.IgnoreNotFound(k8sClient.Delete(ctx, conflictLQ))).To(Succeed())
 				Expect(client.IgnoreNotFound(k8sClient.Delete(ctx, restapiCR))).To(Succeed())
 				Expect(client.IgnoreNotFound(k8sClient.Delete(ctx, controllerCR))).To(Succeed())
 			})
@@ -1114,6 +1189,184 @@ var _ = Describe("WorkloadMixing Controller", func() {
 
 			Expect(k8sClient.Delete(ctx, wmOlder)).To(Succeed())
 			expectAvailableCondition(wmThirdName, metav1.ConditionTrue, ReasonReconciled, "")
+		})
+	})
+
+	Context("When validating referenced LocalQueue lifecycle with a running manager", func() {
+		It("tracks LocalQueue creation, stopPolicy and status tolerance, terminating state, deletion, and recreation", func() {
+			const (
+				lifecycleNS   = "localqueue-lifecycle-test"
+				wmName        = "wm-localqueue-lifecycle"
+				missingQueue  = "missing-q"
+				partGPU       = "gpu"
+				holdFinalizer = "test.k8s-bridge.x-k8s.io/hold-delete"
+				timeout       = 10 * time.Second
+				pollInterval  = 50 * time.Millisecond
+			)
+
+			ns := &corev1.Namespace{ObjectMeta: metav1.ObjectMeta{Name: lifecycleNS}}
+			Expect(k8sClient.Create(ctx, ns)).To(Succeed())
+
+			controllerCR := &slinkyv1beta1.Controller{
+				ObjectMeta: metav1.ObjectMeta{
+					Name:      testSlurmClusterName,
+					Namespace: lifecycleNS,
+				},
+				Spec: slinkyv1beta1.ControllerSpec{
+					SlurmKeyRef: corev1.SecretKeySelector{
+						LocalObjectReference: corev1.LocalObjectReference{Name: testSlurmClusterName},
+						Key:                  keySlurm,
+					},
+					JwtKeyRef: &corev1.SecretKeySelector{
+						LocalObjectReference: corev1.LocalObjectReference{Name: testSlurmClusterName},
+						Key:                  keyJWT,
+					},
+				},
+			}
+			restapiCR := &slinkyv1beta1.RestApi{
+				ObjectMeta: metav1.ObjectMeta{
+					Name:      testSlurmClusterName + "-restapi",
+					Namespace: lifecycleNS,
+				},
+				Spec: slinkyv1beta1.RestApiSpec{
+					ControllerRef: corev1.LocalObjectReference{Name: testSlurmClusterName},
+				},
+			}
+			Expect(k8sClient.Create(ctx, controllerCR)).To(Succeed())
+			Expect(k8sClient.Create(ctx, restapiCR)).To(Succeed())
+
+			DeferCleanup(func() {
+				lqCleanup := newUnstructuredLocalQueue(lifecycleNS, missingQueue)
+				if err := k8sClient.Get(ctx, types.NamespacedName{Namespace: lifecycleNS, Name: missingQueue}, lqCleanup); err == nil {
+					if len(lqCleanup.GetFinalizers()) > 0 {
+						lqCleanup.SetFinalizers(nil)
+						Expect(k8sClient.Update(ctx, lqCleanup)).To(Succeed())
+					}
+					Expect(client.IgnoreNotFound(k8sClient.Delete(ctx, lqCleanup))).To(Succeed())
+				}
+				wmCleanup := &k8sbridgev1alpha1.WorkloadMixing{ObjectMeta: metav1.ObjectMeta{Name: wmName, Namespace: lifecycleNS}}
+				Expect(client.IgnoreNotFound(k8sClient.Delete(ctx, wmCleanup))).To(Succeed())
+				metrics.DeleteWorkloadMixingMetrics(lifecycleNS, wmName)
+				Expect(client.IgnoreNotFound(k8sClient.Delete(ctx, restapiCR))).To(Succeed())
+				Expect(client.IgnoreNotFound(k8sClient.Delete(ctx, controllerCR))).To(Succeed())
+			})
+
+			mgr, err := ctrl.NewManager(cfg, ctrl.Options{
+				Scheme:                 k8sClient.Scheme(),
+				Metrics:                metricsserver.Options{BindAddress: "0"},
+				HealthProbeBindAddress: "0",
+				Controller:             ctrlconfig.Controller{SkipNameValidation: ptr.To(true)},
+			})
+			Expect(err).NotTo(HaveOccurred())
+
+			reconciler := &WorkloadMixingReconciler{
+				Client: mgr.GetClient(),
+				Scheme: mgr.GetScheme(),
+			}
+			Expect(reconciler.SetupWithManager(mgr)).To(Succeed())
+
+			mgrCtx, mgrCancel := context.WithCancel(ctx)
+			mgrDone := make(chan struct{})
+			go func() {
+				defer GinkgoRecover()
+				defer close(mgrDone)
+				Expect(mgr.Start(mgrCtx)).To(Succeed())
+			}()
+			DeferCleanup(func() {
+				mgrCancel()
+				Eventually(mgrDone, timeout).Should(BeClosed())
+			})
+			Expect(mgr.GetCache().WaitForCacheSync(mgrCtx)).To(BeTrue())
+
+			assertWMState := func(g Gomega, status metav1.ConditionStatus, reason, msgSubstr string, expectedGauge float64) {
+				wm := &k8sbridgev1alpha1.WorkloadMixing{}
+				g.Expect(k8sClient.Get(ctx, types.NamespacedName{Namespace: lifecycleNS, Name: wmName}, wm)).To(Succeed())
+				cond := meta.FindStatusCondition(wm.Status.Conditions, k8sbridgev1alpha1.ConditionTypeAvailable)
+				g.Expect(cond).NotTo(BeNil())
+				g.Expect(cond.ObservedGeneration).To(Equal(wm.Generation))
+				g.Expect(cond.Status).To(Equal(status))
+				g.Expect(cond.Reason).To(Equal(reason))
+				if msgSubstr != "" {
+					g.Expect(cond.Message).To(ContainSubstring(msgSubstr))
+				}
+				val, exists := lookupWorkloadMixingAvailableGauge(lifecycleNS, wmName)
+				g.Expect(exists).To(BeTrue())
+				g.Expect(val).To(Equal(expectedGauge))
+			}
+
+			// Step 1: WM created before LocalQueue exists -> Available=False (LocalQueueNotFound).
+			wm := &k8sbridgev1alpha1.WorkloadMixing{
+				ObjectMeta: metav1.ObjectMeta{Name: wmName, Namespace: lifecycleNS},
+				Spec: k8sbridgev1alpha1.WorkloadMixingSpec{
+					ControllerRef: corev1.LocalObjectReference{Name: testSlurmClusterName},
+					PartitionsMapping: []k8sbridgev1alpha1.PartitionMapping{
+						{Partition: partGPU, LocalQueue: missingQueue},
+					},
+				},
+			}
+			Expect(k8sClient.Create(ctx, wm)).To(Succeed())
+			Eventually(func(g Gomega) {
+				assertWMState(g, metav1.ConditionFalse, rules.ReasonLocalQueueNotFound,
+					`LocalQueue "missing-q" not found (partition: "gpu")`, 0.0)
+			}, timeout, pollInterval).Should(Succeed())
+
+			// Step 2: Create missing LocalQueue with a dummy finalizer -> metadata watch flips WM to Available=True.
+			lq := newUnstructuredLocalQueue(lifecycleNS, missingQueue)
+			lq.SetFinalizers([]string{holdFinalizer})
+			Expect(k8sClient.Create(ctx, lq)).To(Succeed())
+			Eventually(func(g Gomega) {
+				assertWMState(g, metav1.ConditionTrue, ReasonReconciled, "", 1.0)
+			}, timeout, pollInterval).Should(Succeed())
+
+			// Step 3: Update spec.stopPolicy and status.conditions -> WM stays Available=True
+			// even when Reconcile runs directly against the updated cached metadata.
+			Expect(unstructured.SetNestedField(lq.Object, "Hold", "spec", "stopPolicy")).To(Succeed())
+			Expect(k8sClient.Update(ctx, lq)).To(Succeed())
+			Expect(unstructured.SetNestedSlice(lq.Object, []any{
+				map[string]any{
+					"type":   "Active",
+					"status": "False",
+					"reason": "Stopped",
+				},
+			}, "status", "conditions")).To(Succeed())
+			Expect(k8sClient.Status().Update(ctx, lq)).To(Succeed())
+
+			Eventually(func(g Gomega) {
+				cachedLQ := refresolver.NewLocalQueueMeta()
+				g.Expect(mgr.GetClient().Get(ctx, types.NamespacedName{Namespace: lifecycleNS, Name: missingQueue}, cachedLQ)).To(Succeed())
+				g.Expect(cachedLQ.ResourceVersion).To(Equal(lq.GetResourceVersion()))
+			}, timeout, pollInterval).Should(Succeed())
+			_, err = reconciler.Reconcile(ctx, reconcile.Request{NamespacedName: types.NamespacedName{Namespace: lifecycleNS, Name: wmName}})
+			Expect(err).NotTo(HaveOccurred())
+			assertWMState(Default, metav1.ConditionTrue, ReasonReconciled, "", 1.0)
+
+			// Step 4: Delete LocalQueue while held by finalizer -> DeletionTimestamp transition flips WM to Available=False.
+			Expect(k8sClient.Delete(ctx, lq)).To(Succeed())
+			Eventually(func(g Gomega) {
+				assertWMState(g, metav1.ConditionFalse, rules.ReasonLocalQueueNotFound, "is being deleted", 0.0)
+			}, timeout, pollInterval).Should(Succeed())
+
+			// Step 5: Remove finalizer -> DeleteEvent updates message to "not found"; recreating returns WM to Available=True.
+			fetchedLQ := newUnstructuredLocalQueue(lifecycleNS, missingQueue)
+			Expect(k8sClient.Get(ctx, types.NamespacedName{Namespace: lifecycleNS, Name: missingQueue}, fetchedLQ)).To(Succeed())
+			fetchedLQ.SetFinalizers(nil)
+			Expect(k8sClient.Update(ctx, fetchedLQ)).To(Succeed())
+
+			Eventually(func(g Gomega) {
+				assertWMState(g, metav1.ConditionFalse, rules.ReasonLocalQueueNotFound, "not found", 0.0)
+			}, timeout, pollInterval).Should(Succeed())
+
+			recreatedLQ := newUnstructuredLocalQueue(lifecycleNS, missingQueue)
+			Expect(k8sClient.Create(ctx, recreatedLQ)).To(Succeed())
+			Eventually(func(g Gomega) {
+				assertWMState(g, metav1.ConditionTrue, ReasonReconciled, "", 1.0)
+			}, timeout, pollInterval).Should(Succeed())
+
+			// Step 6: Delete finalizer-free LocalQueue -> direct DeleteEvent flips WM to Available=False.
+			Expect(k8sClient.Delete(ctx, recreatedLQ)).To(Succeed())
+			Eventually(func(g Gomega) {
+				assertWMState(g, metav1.ConditionFalse, rules.ReasonLocalQueueNotFound, "not found", 0.0)
+			}, timeout, pollInterval).Should(Succeed())
 		})
 	})
 })
