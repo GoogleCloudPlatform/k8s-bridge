@@ -18,7 +18,6 @@ package rules
 
 import (
 	"context"
-	"fmt"
 	"strings"
 
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
@@ -33,8 +32,6 @@ import (
 
 // ReasonLocalQueueNotFound indicates one or more referenced Kueue LocalQueue resources do not exist or are terminating.
 const ReasonLocalQueueNotFound = "LocalQueueNotFound"
-
-const localQueueStateNotFound = "not found"
 
 // LocalQueueRule validates that every Kueue LocalQueue referenced by a WorkloadMixing exists and is not terminating.
 type LocalQueueRule struct{}
@@ -61,7 +58,7 @@ func (LocalQueueRule) Validate(ctx context.Context, reader client.Reader, wm *k8
 	for _, queueName := range queueOrder {
 		partitions := queuePartitions[queueName]
 		if queueName == "" {
-			messages = append(messages, formatLocalQueueFailure(queueName, localQueueStateNotFound, partitions))
+			messages = append(messages, formatResourcePartitionsFailure("LocalQueue", queueName, resourceStateNotFound, partitions))
 			continue
 		}
 
@@ -70,7 +67,7 @@ func (LocalQueueRule) Validate(ctx context.Context, reader client.Reader, wm *k8
 		if err != nil {
 			if apierrors.IsNotFound(err) {
 				logger.V(1).Info("Referenced LocalQueue not found", "localQueue", lqKey)
-				messages = append(messages, formatLocalQueueFailure(queueName, localQueueStateNotFound, partitions))
+				messages = append(messages, formatResourcePartitionsFailure("LocalQueue", queueName, resourceStateNotFound, partitions))
 				continue
 			}
 			return nil, err
@@ -78,7 +75,7 @@ func (LocalQueueRule) Validate(ctx context.Context, reader client.Reader, wm *k8
 
 		if !lqMeta.DeletionTimestamp.IsZero() {
 			logger.V(1).Info("Referenced LocalQueue is terminating", "localQueue", lqKey)
-			messages = append(messages, formatLocalQueueFailure(queueName, "is being deleted", partitions))
+			messages = append(messages, formatResourcePartitionsFailure("LocalQueue", queueName, resourceStateBeingDeleted, partitions))
 		}
 	}
 
@@ -110,15 +107,4 @@ func (LocalQueueRule) Watch() *RuleWatch {
 			return false
 		},
 	}
-}
-
-func formatLocalQueueFailure(queueName, state string, partitions []string) string {
-	if len(partitions) == 1 {
-		return fmt.Sprintf("LocalQueue %q %s (partition: %q)", queueName, state, partitions[0])
-	}
-	quoted := make([]string, len(partitions))
-	for i, p := range partitions {
-		quoted[i] = fmt.Sprintf("%q", p)
-	}
-	return fmt.Sprintf("LocalQueue %q %s (partitions: %s)", queueName, state, strings.Join(quoted, ", "))
 }
