@@ -47,6 +47,7 @@ import (
 	"github.com/GoogleCloudPlatform/k8s-bridge/internal/clientmap"
 	"github.com/GoogleCloudPlatform/k8s-bridge/internal/metrics"
 	"github.com/GoogleCloudPlatform/k8s-bridge/internal/utils/slurmtypes"
+	"github.com/GoogleCloudPlatform/k8s-bridge/test/utils"
 	slurmclient "github.com/SlinkyProject/slurm-client/pkg/client"
 	slurmclientfake "github.com/SlinkyProject/slurm-client/pkg/client/fake"
 	slurmclientinterceptor "github.com/SlinkyProject/slurm-client/pkg/client/interceptor"
@@ -1400,5 +1401,228 @@ func TestJobTeardownReconciler_HandleTeardown_ReconciliationTimeoutShortCircuits
 	}
 	if nodeDeleteAttempts == 0 || nodeDeleteAttempts >= totalNodes {
 		t.Errorf("Expected reconciliationTimeout to short-circuit node cleanup before all %d nodes were attempted, got %d attempts", totalNodes, nodeDeleteAttempts)
+	}
+}
+
+func TestJobTeardownReconciler_HandleTeardown_ControllerAnnotation(t *testing.T) {
+	const (
+		origCtrl = "orig-controller"
+		newCtrl  = "new-controller"
+		origUID  = types.UID("orig-wm-uid")
+		newUID   = types.UID("new-wm-uid")
+	)
+
+	t.Run("deletes dynamic nodes via JobSet annotation when parent WorkloadMixing is NotFound", func(t *testing.T) {
+		scheme := runtime.NewScheme()
+		_ = corev1.AddToScheme(scheme)
+		_ = k8sbridgev1alpha1.AddToScheme(scheme)
+		_ = jobsetv1alpha2.AddToScheme(scheme)
+		_ = slinkyv1beta1.AddToScheme(scheme)
+
+		js := newTestJobSet(testJobSet101Name).
+			withNamespace(testNamespace).
+			withFinalizers(FinalizerJobSet).
+			withSlurmdReplicas(1).
+			withAnnotations(map[string]string{AnnotationSlurmController: origCtrl}).
+			withOwnerReference(metav1.OwnerReference{
+				Kind: KindWorkloadMixing,
+				Name: reconWmName,
+				UID:  origUID,
+			}).
+			build()
+
+		fakeClient := fake.NewClientBuilder().WithScheme(scheme).WithObjects(js).Build()
+		origSlurm := &utils.SlurmClient{}
+		cm := clientmap.NewClientMap()
+		cm.Add(t.Context(), types.NamespacedName{Namespace: testNamespace, Name: origCtrl}, origSlurm)
+
+		reconciler := &JobTeardownReconciler{
+			Client:    fakeClient,
+			ClientMap: cm,
+		}
+
+		ev := slurmtypes.SlurmJobTeardownEvent{
+			JobID:          "101",
+			WorkloadMixing: types.NamespacedName{Namespace: testNamespace, Name: reconWmName},
+			Partition:      testBatchPartition,
+			Reason:         metrics.ReasonJobCompleted,
+		}
+
+		if err := reconciler.handleTeardown(t.Context(), ev); err != nil {
+			t.Fatalf("handleTeardown() error = %v, want nil", err)
+		}
+		if diff := cmp.Diff([]string{"slurm-job-101-slurmd-0-0"}, origSlurm.GetDeletedNodes()); diff != "" {
+			t.Errorf("Deleted nodes on original controller mismatch (-want +got):\n%s", diff)
+		}
+		if diff := cmp.Diff(jobSetState{}, getJobSetState(t, fakeClient, client.ObjectKeyFromObject(js)), cmpopts.EquateEmpty()); diff != "" {
+			t.Errorf("JobSet state mismatch (-want +got):\n%s", diff)
+		}
+	})
+
+	t.Run("deletes dynamic nodes on original controller and skips events when WorkloadMixing was recreated with new UID and controller", func(t *testing.T) {
+		scheme := runtime.NewScheme()
+		_ = corev1.AddToScheme(scheme)
+		_ = k8sbridgev1alpha1.AddToScheme(scheme)
+		_ = jobsetv1alpha2.AddToScheme(scheme)
+		_ = slinkyv1beta1.AddToScheme(scheme)
+
+		recreatedWM := newTestWorkloadMixing(reconWmName, newCtrl, "", "")
+		recreatedWM.UID = newUID
+
+		js := newTestJobSet(testJobSet101Name).
+			withNamespace(testNamespace).
+			withFinalizers(FinalizerJobSet).
+			withSlurmdReplicas(1).
+			withAnnotations(map[string]string{AnnotationSlurmController: origCtrl}).
+			withOwnerReference(metav1.OwnerReference{
+				Kind: KindWorkloadMixing,
+				Name: reconWmName,
+				UID:  origUID,
+			}).
+			build()
+
+		fakeClient := fake.NewClientBuilder().WithScheme(scheme).WithObjects(recreatedWM, js).Build()
+		origSlurm := &utils.SlurmClient{}
+		newSlurm := &utils.SlurmClient{}
+		cm := clientmap.NewClientMap()
+		cm.Add(t.Context(), types.NamespacedName{Namespace: testNamespace, Name: origCtrl}, origSlurm)
+		cm.Add(t.Context(), types.NamespacedName{Namespace: testNamespace, Name: newCtrl}, newSlurm)
+		fakeRecorder := record.NewFakeRecorder(10)
+
+		reconciler := &JobTeardownReconciler{
+			Client:    fakeClient,
+			ClientMap: cm,
+			Recorder:  fakeRecorder,
+		}
+
+		ev := slurmtypes.SlurmJobTeardownEvent{
+			JobID:          "101",
+			WorkloadMixing: client.ObjectKeyFromObject(recreatedWM),
+			Partition:      testBatchPartition,
+			Reason:         metrics.ReasonJobCompleted,
+		}
+
+		if err := reconciler.handleTeardown(t.Context(), ev); err != nil {
+			t.Fatalf("handleTeardown() error = %v, want nil", err)
+		}
+		if diff := cmp.Diff([]string{"slurm-job-101-slurmd-0-0"}, origSlurm.GetDeletedNodes()); diff != "" {
+			t.Errorf("Deleted nodes on original controller mismatch (-want +got):\n%s", diff)
+		}
+		if len(newSlurm.GetDeletedNodes()) != 0 {
+			t.Errorf("Expected no node deletions on recreated controller, got %v", newSlurm.GetDeletedNodes())
+		}
+		if diff := cmp.Diff(jobSetState{}, getJobSetState(t, fakeClient, client.ObjectKeyFromObject(js)), cmpopts.EquateEmpty()); diff != "" {
+			t.Errorf("JobSet state mismatch (-want +got):\n%s", diff)
+		}
+		select {
+		case event := <-fakeRecorder.Events:
+			t.Errorf("Expected no event recorded on recreated WorkloadMixing, got: %s", event)
+		default:
+		}
+	})
+
+	t.Run("retains finalizer when parent WorkloadMixing is NotFound and annotated Controller exists without client", func(t *testing.T) {
+		scheme := runtime.NewScheme()
+		_ = corev1.AddToScheme(scheme)
+		_ = k8sbridgev1alpha1.AddToScheme(scheme)
+		_ = jobsetv1alpha2.AddToScheme(scheme)
+		_ = slinkyv1beta1.AddToScheme(scheme)
+
+		ctrlCR := &slinkyv1beta1.Controller{
+			ObjectMeta: metav1.ObjectMeta{Name: origCtrl, Namespace: testNamespace},
+		}
+		js := newTestJobSet(testJobSet101Name).
+			withNamespace(testNamespace).
+			withFinalizers(FinalizerJobSet).
+			withSlurmdReplicas(1).
+			withAnnotations(map[string]string{AnnotationSlurmController: origCtrl}).
+			build()
+
+		fakeClient := fake.NewClientBuilder().WithScheme(scheme).WithObjects(ctrlCR, js).Build()
+		reconciler := &JobTeardownReconciler{
+			Client:    fakeClient,
+			ClientMap: clientmap.NewClientMap(),
+		}
+
+		ev := slurmtypes.SlurmJobTeardownEvent{
+			JobID:          "101",
+			WorkloadMixing: types.NamespacedName{Namespace: testNamespace, Name: reconWmName},
+			Partition:      testBatchPartition,
+			Reason:         metrics.ReasonJobCompleted,
+		}
+
+		if err := reconciler.handleTeardown(t.Context(), ev); !errors.Is(err, errSlurmClientNotReady) {
+			t.Fatalf("handleTeardown() error = %v, want errSlurmClientNotReady", err)
+		}
+		want := jobSetState{Exists: true, Deleting: false, Finalizers: []string{FinalizerJobSet}}
+		if diff := cmp.Diff(want, getJobSetState(t, fakeClient, client.ObjectKeyFromObject(js)), cmpopts.EquateEmpty()); diff != "" {
+			t.Errorf("JobSet state mismatch (-want +got):\n%s", diff)
+		}
+	})
+
+	for _, withEventWM := range []bool{true, false} {
+		name := "skips teardown when JobSet is owned by a different WorkloadMixing and event WorkloadMixing is NotFound"
+		if withEventWM {
+			name = "skips teardown when JobSet is owned by a different WorkloadMixing and event WorkloadMixing exists"
+		}
+		t.Run(name, func(t *testing.T) {
+			scheme := runtime.NewScheme()
+			_ = corev1.AddToScheme(scheme)
+			_ = k8sbridgev1alpha1.AddToScheme(scheme)
+			_ = jobsetv1alpha2.AddToScheme(scheme)
+			_ = slinkyv1beta1.AddToScheme(scheme)
+
+			otherWM := newTestWorkloadMixing("other-wm", newCtrl, "", "")
+			otherWM.UID = newUID
+
+			js := newTestJobSet(testJobSet101Name).
+				withNamespace(testNamespace).
+				withFinalizers(FinalizerJobSet).
+				withSlurmdReplicas(1).
+				withAnnotations(map[string]string{AnnotationSlurmController: newCtrl}).
+				withOwnerReference(metav1.OwnerReference{
+					Kind: KindWorkloadMixing,
+					Name: otherWM.Name,
+					UID:  otherWM.UID,
+				}).
+				build()
+
+			objs := []client.Object{otherWM, js}
+			if withEventWM {
+				eventWM := newTestWorkloadMixing(reconWmName, origCtrl, "", "")
+				eventWM.UID = origUID
+				objs = append(objs, eventWM)
+			}
+			fakeClient := fake.NewClientBuilder().WithScheme(scheme).WithObjects(objs...).Build()
+
+			origSlurm := &utils.SlurmClient{}
+			newSlurm := &utils.SlurmClient{}
+			cm := clientmap.NewClientMap()
+			cm.Add(t.Context(), types.NamespacedName{Namespace: testNamespace, Name: origCtrl}, origSlurm)
+			cm.Add(t.Context(), types.NamespacedName{Namespace: testNamespace, Name: newCtrl}, newSlurm)
+
+			reconciler := &JobTeardownReconciler{
+				Client:    fakeClient,
+				ClientMap: cm,
+			}
+
+			ev := slurmtypes.SlurmJobTeardownEvent{
+				JobID:          "101",
+				WorkloadMixing: types.NamespacedName{Namespace: testNamespace, Name: reconWmName},
+				Partition:      testBatchPartition,
+				Reason:         metrics.ReasonJobCompleted,
+			}
+
+			if err := reconciler.handleTeardown(t.Context(), ev); err != nil {
+				t.Fatalf("handleTeardown() error = %v, want nil", err)
+			}
+			if len(origSlurm.GetDeletedNodes()) != 0 || len(newSlurm.GetDeletedNodes()) != 0 {
+				t.Errorf("Expected no deleted nodes, got orig=%v new=%v", origSlurm.GetDeletedNodes(), newSlurm.GetDeletedNodes())
+			}
+			want := jobSetState{Exists: true, Deleting: false, Finalizers: []string{FinalizerJobSet}}
+			if diff := cmp.Diff(want, getJobSetState(t, fakeClient, client.ObjectKeyFromObject(js)), cmpopts.EquateEmpty()); diff != "" {
+				t.Errorf("JobSet state mismatch (-want +got):\n%s", diff)
+			}
+		})
 	}
 }

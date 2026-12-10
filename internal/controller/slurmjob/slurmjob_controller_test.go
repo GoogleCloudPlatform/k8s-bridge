@@ -54,6 +54,7 @@ import (
 	slurmclientinterceptor "github.com/SlinkyProject/slurm-client/pkg/client/interceptor"
 	"github.com/SlinkyProject/slurm-client/pkg/object"
 	slurmclienttypes "github.com/SlinkyProject/slurm-client/pkg/types"
+	slinkyv1beta1 "github.com/SlinkyProject/slurm-operator/api/v1beta1"
 	"github.com/google/go-cmp/cmp"
 	"github.com/google/go-cmp/cmp/cmpopts"
 	"github.com/prometheus/client_golang/prometheus/testutil"
@@ -673,28 +674,146 @@ func TestReconcile_DeletingJobSet_FinalizerAndDynamicNodes(t *testing.T) {
 		env.verifyJobSetNotFound()
 	})
 
-	t.Run("Deleting JobSet when parent WorkloadMixing is NotFound removes finalizer", func(t *testing.T) {
-		deletingJS := newReconTestJobSet().
-			withSuspend(false).
-			withSlurmdReplicas(1).
-			withDeletionTimestamp().
-			build()
-
-		env := newReconcileTestEnv(t, withExtraObjects(deletingJS))
-		if err := env.baseClient.Delete(t.Context(), env.wm); err != nil {
-			t.Fatalf("Failed to delete WorkloadMixing: %v", err)
+	t.Run("Deleting JobSet when parent WorkloadMixing is NotFound runs Slurm cleanup via annotation", func(t *testing.T) {
+		tests := []struct {
+			name             string
+			jobSet           *jobsetv1alpha2.JobSet
+			job              *slurmclienttypes.V0044JobInfo
+			slurmGetErr      error
+			withoutCtrl      bool
+			withoutClient    bool
+			wantErr          bool
+			wantRequeueAfter time.Duration
+			wantCancel       bool
+			wantDeletedNodes []string
+			wantJobSet       jobSetState
+		}{
+			{
+				name: "cancels active Slurm job, deletes dynamic nodes, and releases finalizer",
+				jobSet: newReconTestJobSet().
+					withSuspend(false).
+					withSlurmdReplicas(1).
+					withDeletionTimestamp().
+					build(),
+				job: newReconTestJob().
+					withJobState(slurmapi.V0044JobInfoJobStateRUNNING).
+					withHold(false).
+					withTranslatedJobMarkers().
+					build(),
+				wantCancel:       true,
+				wantDeletedNodes: []string{dynamicNode0},
+				wantJobSet:       jobSetState{},
+			},
+			{
+				name: "skips cancelling terminal Slurm job, deletes dynamic nodes, and releases finalizer",
+				jobSet: newReconTestJobSet().
+					withSuspend(false).
+					withSlurmdReplicas(1).
+					withDeletionTimestamp().
+					build(),
+				job: newReconTestJob().
+					withJobState(slurmapi.V0044JobInfoJobStateCOMPLETED).
+					withHold(false).
+					withTranslatedJobMarkers().
+					build(),
+				wantDeletedNodes: []string{dynamicNode0},
+				wantJobSet:       jobSetState{},
+			},
+			{
+				name: "deletes dynamic nodes and releases finalizer when Slurm job is NotFound",
+				jobSet: newReconTestJobSet().
+					withSuspend(false).
+					withSlurmdReplicas(1).
+					withDeletionTimestamp().
+					build(),
+				slurmGetErr:      errors.New("[Not Found, Invalid job id specified]"),
+				wantDeletedNodes: []string{dynamicNode0},
+				wantJobSet:       jobSetState{},
+			},
+			{
+				name: "retains finalizer and returns error on transient Slurm Get failure",
+				jobSet: newReconTestJobSet().
+					withSuspend(false).
+					withSlurmdReplicas(1).
+					withDeletionTimestamp().
+					build(),
+				slurmGetErr: errors.New("connection refused"),
+				wantErr:     true,
+				wantJobSet:  jobSetState{Exists: true, Deleting: true, Finalizers: []string{FinalizerJobSet}},
+			},
+			{
+				name: "requeues and retains finalizer when annotated Controller CR exists but client is not ready",
+				jobSet: newReconTestJobSet().
+					withSuspend(false).
+					withSlurmdReplicas(1).
+					withDeletionTimestamp().
+					build(),
+				withoutClient:    true,
+				wantRequeueAfter: 5 * time.Second,
+				wantJobSet:       jobSetState{Exists: true, Deleting: true, Finalizers: []string{FinalizerJobSet}},
+			},
+			{
+				name: "releases finalizer without Slurm calls when annotated Controller CR is gone",
+				jobSet: newReconTestJobSet().
+					withSuspend(false).
+					withSlurmdReplicas(1).
+					withDeletionTimestamp().
+					build(),
+				withoutCtrl:   true,
+				withoutClient: true,
+				wantJobSet:    jobSetState{},
+			},
+			{
+				name: "releases finalizer without Slurm calls for legacy pre-upgrade JobSet without annotation",
+				jobSet: newTestJobSet("slurm-job-" + reconJobIDStr).
+					withFinalizers(FinalizerJobSet).
+					withSlurmdReplicas(1).
+					withDeletionTimestamp().
+					withOwnerReference(metav1.OwnerReference{
+						Kind: KindWorkloadMixing,
+						Name: reconWmName,
+					}).
+					build(),
+				wantJobSet: jobSetState{},
+			},
 		}
 
-		res, err := env.reconcile()
-		if err != nil {
-			t.Fatalf("Expected no error when WorkloadMixing is NotFound for deleting JobSet, got: %v", err)
-		}
-		if res != (ctrl.Result{}) {
-			t.Errorf("Expected empty result, got %v", res)
-		}
+		for _, tc := range tests {
+			t.Run(tc.name, func(t *testing.T) {
+				opts := []reconcileEnvOpt{withExtraObjects(tc.jobSet)}
+				if tc.job != nil {
+					opts = append(opts, withPendingSlurmJobs(tc.job))
+				}
+				if tc.withoutCtrl {
+					opts = append(opts, withWithoutController())
+				}
+				if tc.withoutClient {
+					opts = append(opts, withWithoutSlurmClient())
+				}
+				env := newReconcileTestEnv(t, opts...)
+				env.mockSlurm.GetError = tc.slurmGetErr
+				if err := env.baseClient.Delete(t.Context(), env.wm); err != nil {
+					t.Fatalf("Failed to delete WorkloadMixing: %v", err)
+				}
 
-		env.verifyJobSetNotFound()
-		env.verifyNoSlurmUpdates()
+				res, err := env.reconcile()
+				if gotErr := err != nil; gotErr != tc.wantErr {
+					t.Fatalf("Reconcile() error = %v, wantErr %v", err, tc.wantErr)
+				}
+				if res.RequeueAfter != tc.wantRequeueAfter {
+					t.Errorf("Reconcile() RequeueAfter = %v, want %v", res.RequeueAfter, tc.wantRequeueAfter)
+				}
+				if diff := cmp.Diff(tc.wantJobSet, getJobSetState(t, env.baseClient, env.jobSetKey), cmpopts.EquateEmpty()); diff != "" {
+					t.Errorf("JobSet state mismatch (-want +got):\n%s", diff)
+				}
+				if tc.wantCancel {
+					env.verifySlurmCancellation(ReasonJobSetMissing)
+				} else if len(env.mockSlurm.GetDeletedJobs()) != 0 {
+					t.Errorf("Expected no Slurm job cancellations, got %v", env.mockSlurm.GetDeletedJobs())
+				}
+				env.verifySlurmNodesDeleted(tc.wantDeletedNodes...)
+			})
+		}
 	})
 
 	t.Run("Live JobSet keeps finalizer when Slurm job is purged (NotFound)", func(t *testing.T) {
@@ -3174,63 +3293,112 @@ func TestReconcile_UnownedJobSet_Skipped(t *testing.T) {
 	}
 }
 
-func TestReconcile_StaleOwnerUID_DeletingJobSet_ReleasesFinalizerWithoutSlurmCleanup(t *testing.T) {
+func TestReconcile_StaleOwnerUID_DeletingJobSet_CleanupViaAnnotationAndLegacyFallback(t *testing.T) {
 	const (
-		currentWMUID = types.UID("current-wm-uid")
-		staleWMUID   = types.UID("stale-wm-uid")
+		currentWMUID       = types.UID("current-wm-uid")
+		staleWMUID         = types.UID("stale-wm-uid")
+		recreatedCtrlName  = "recreated-controller"
+		originalCtrlName   = reconControllerName
+		wantDeletedNodeStr = "slurm-job-12345-slurmd-0-0"
 	)
 
-	tests := []struct {
-		name        string
-		job         *slurmclienttypes.V0044JobInfo
-		slurmGetErr error
-	}{
-		{
-			name: "reconcileActiveJob releases finalizer without touching Slurm when active Slurm job exists",
-			job: newReconTestJob().
-				withJobState(slurmapi.V0044JobInfoJobStateRUNNING).
-				withHold(false).
-				withTranslatedJobMarkers().
-				build(),
-		},
-		{
-			name:        "releaseFinalizerForDeletingJobSet releases finalizer without deleting Slurm nodes when Slurm job is NotFound",
-			slurmGetErr: errors.New("[Not Found, Invalid job id specified]"),
-		},
-	}
+	t.Run("legacy unannotated deleting JobSet releases finalizer without Slurm calls", func(t *testing.T) {
+		tests := []struct {
+			name        string
+			job         *slurmclienttypes.V0044JobInfo
+			slurmGetErr error
+		}{
+			{
+				name: "active Slurm job exists",
+				job: newReconTestJob().
+					withJobState(slurmapi.V0044JobInfoJobStateRUNNING).
+					withHold(false).
+					withTranslatedJobMarkers().
+					build(),
+			},
+			{
+				name:        "Slurm job is NotFound",
+				slurmGetErr: errors.New("[Not Found, Invalid job id specified]"),
+			},
+		}
 
-	for _, tc := range tests {
-		t.Run(tc.name, func(t *testing.T) {
-			deletingJS := newTestJobSet("slurm-job-" + reconJobIDStr).
-				withFinalizers(FinalizerJobSet).
-				withSlurmdReplicas(1).
-				withDeletionTimestamp().
-				withOwnerReference(metav1.OwnerReference{
-					Kind: KindWorkloadMixing,
-					Name: reconWmName,
-					UID:  staleWMUID,
-				}).
-				build()
+		for _, tc := range tests {
+			t.Run(tc.name, func(t *testing.T) {
+				deletingJS := newTestJobSet("slurm-job-" + reconJobIDStr).
+					withFinalizers(FinalizerJobSet).
+					withSlurmdReplicas(1).
+					withDeletionTimestamp().
+					withOwnerReference(metav1.OwnerReference{
+						Kind: KindWorkloadMixing,
+						Name: reconWmName,
+						UID:  staleWMUID,
+					}).
+					build()
 
-			opts := []reconcileEnvOpt{
-				withWorkloadMixingModifier(func(wm *k8sbridgev1alpha1.WorkloadMixing) {
-					wm.UID = currentWMUID
-				}),
-				withExtraObjects(deletingJS),
-			}
-			if tc.job != nil {
-				opts = append(opts, withPendingSlurmJobs(tc.job))
-			}
-			env := newReconcileTestEnv(t, opts...)
-			env.mockSlurm.GetError = tc.slurmGetErr
+				opts := []reconcileEnvOpt{
+					withWorkloadMixingModifier(func(wm *k8sbridgev1alpha1.WorkloadMixing) {
+						wm.UID = currentWMUID
+					}),
+					withExtraObjects(deletingJS),
+				}
+				if tc.job != nil {
+					opts = append(opts, withPendingSlurmJobs(tc.job))
+				}
+				env := newReconcileTestEnv(t, opts...)
+				env.mockSlurm.GetError = tc.slurmGetErr
 
-			res, err := env.reconcile()
-			if err != nil || res != (ctrl.Result{}) {
-				t.Fatalf("Reconcile() = (%v, %v), want (empty, nil)", res, err)
-			}
+				res, err := env.reconcile()
+				if err != nil || res != (ctrl.Result{}) {
+					t.Fatalf("Reconcile() = (%v, %v), want (empty, nil)", res, err)
+				}
 
-			env.verifyJobSetNotFound()
-			env.verifyNoSlurmUpdates()
-		})
-	}
+				env.verifyJobSetNotFound()
+				env.verifyNoSlurmUpdates()
+			})
+		}
+	})
+
+	t.Run("annotated deleting JobSet cleans up original controller even when recreated WorkloadMixing targets a different unhealthy controller", func(t *testing.T) {
+		deletingJS := newTestJobSet("slurm-job-" + reconJobIDStr).
+			withFinalizers(FinalizerJobSet).
+			withSlurmdReplicas(1).
+			withDeletionTimestamp().
+			withAnnotations(map[string]string{
+				AnnotationSlurmController: originalCtrlName,
+			}).
+			withOwnerReference(metav1.OwnerReference{
+				Kind: KindWorkloadMixing,
+				Name: reconWmName,
+				UID:  staleWMUID,
+			}).
+			build()
+
+		activeJob := newReconTestJob().
+			withJobState(slurmapi.V0044JobInfoJobStateRUNNING).
+			withHold(false).
+			withTranslatedJobMarkers().
+			build()
+
+		// recreatedCtrlName has no ClientMap entry to simulate an unready recreated controller.
+		recreatedCtrl := &slinkyv1beta1.Controller{
+			ObjectMeta: metav1.ObjectMeta{Name: recreatedCtrlName, Namespace: reconNamespace},
+		}
+		env := newReconcileTestEnv(t,
+			withWorkloadMixingModifier(func(wm *k8sbridgev1alpha1.WorkloadMixing) {
+				wm.UID = currentWMUID
+				wm.Spec.ControllerRef.Name = recreatedCtrlName
+			}),
+			withExtraObjects(deletingJS, recreatedCtrl),
+			withPendingSlurmJobs(activeJob),
+		)
+
+		res, err := env.reconcile()
+		if err != nil || res != (ctrl.Result{}) {
+			t.Fatalf("Reconcile() = (%v, %v), want (empty, nil)", res, err)
+		}
+
+		env.verifySlurmCancellation(ReasonJobSetMissing)
+		env.verifySlurmNodesDeleted(wantDeletedNodeStr)
+		env.verifyJobSetNotFound()
+	})
 }
