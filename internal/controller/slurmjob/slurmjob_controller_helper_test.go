@@ -153,6 +153,9 @@ func newReconTestJobSet() *testJobSetBuilder {
 			LabelSlurmJobID:     reconJobIDStr,
 			LabelSlurmPartition: reconPartitionName,
 		}).
+		withAnnotations(map[string]string{
+			AnnotationSlurmController: reconControllerName,
+		}).
 		withOwnerReference(metav1.OwnerReference{
 			Kind: KindWorkloadMixing,
 			Name: reconWmName,
@@ -198,6 +201,14 @@ func (b *testJobSetBuilder) withLabels(labels map[string]string) *testJobSetBuil
 		b.jobSet.Labels = make(map[string]string)
 	}
 	maps.Copy(b.jobSet.Labels, labels)
+	return b
+}
+
+func (b *testJobSetBuilder) withAnnotations(annotations map[string]string) *testJobSetBuilder {
+	if b.jobSet.Annotations == nil {
+		b.jobSet.Annotations = make(map[string]string)
+	}
+	maps.Copy(b.jobSet.Annotations, annotations)
 	return b
 }
 
@@ -440,6 +451,9 @@ func (e *reconcileTestEnv) verifyJobSetCreated(wantQueue string, wantJobID strin
 	}
 	if !slices.Contains(js.Finalizers, FinalizerJobSet) {
 		e.t.Errorf("Expected JobSet to contain finalizer %q, got %v", FinalizerJobSet, js.Finalizers)
+	}
+	if js.Annotations[AnnotationSlurmController] != reconControllerName {
+		e.t.Errorf("Expected JobSet controller annotation %q, got %q", reconControllerName, js.Annotations[AnnotationSlurmController])
 	}
 	if wantQueue != "" && js.Labels[LabelKueueQueue] != wantQueue {
 		e.t.Errorf("Expected JobSet queue label %q, got %q", wantQueue, js.Labels[LabelKueueQueue])
