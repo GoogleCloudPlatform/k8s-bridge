@@ -125,6 +125,12 @@ func (r *JobTeardownReconciler) handleTeardown(ctx context.Context, ev slurmtype
 		return fmt.Errorf("failed to get JobSet %s/%s: %w", ev.WorkloadMixing.Namespace, jobSetName, err)
 	}
 
+	// Skip JobSets owned by another WorkloadMixing (different controllers can share slurm-job-<jobID> names).
+	if hasWorkloadMixingOwnerRef(js) && !isJobSetOwnedByWMName(js, ev.WorkloadMixing.Name) {
+		logger.V(1).Info("JobSet is owned by a different WorkloadMixing, skipping teardown", "jobSet", jobSetName)
+		return nil
+	}
+
 	// Fetch parent WorkloadMixing
 	wm := &k8sbridgev1alpha1.WorkloadMixing{}
 	if err := r.Get(ctx, ev.WorkloadMixing, wm); err != nil {
@@ -133,9 +139,12 @@ func (r *JobTeardownReconciler) handleTeardown(ctx context.Context, ev slurmtype
 		}
 		logger.V(1).Info("Parent WorkloadMixing not found, skipping event and gauge update")
 		wm = nil
+	} else if hasWorkloadMixingOwnerRef(js) && !isJobSetOwnedByWM(js, wm) {
+		logger.V(1).Info("Parent WorkloadMixing UID mismatch, skipping event and gauge update", "jobSet", jobSetName)
+		wm = nil
 	}
 
-	slurmClient, err := r.slurmClientForCleanup(ctx, wm)
+	slurmClient, err := r.slurmClientForCleanup(ctx, js, wm)
 	if err != nil {
 		return err
 	}
@@ -196,26 +205,12 @@ func (r *JobTeardownReconciler) handleTeardown(ctx context.Context, ev slurmtype
 	return nil
 }
 
-// slurmClientForCleanup returns the Slurm client used to delete the JobSet's dynamic nodes. It returns nil
-// if node cleanup is impossible (no WorkloadMixing or Slurm Controller), and an error if the Slurm client
-// is not ready yet so the finalizer is retained.
-func (r *JobTeardownReconciler) slurmClientForCleanup(ctx context.Context, wm *k8sbridgev1alpha1.WorkloadMixing) (slurmclient.Client, error) {
-	if wm == nil || r.ClientMap == nil || wm.Spec.ControllerRef.Name == "" {
-		return nil, nil
-	}
-	controllerKey := types.NamespacedName{Namespace: wm.Namespace, Name: wm.Spec.ControllerRef.Name}
-	if slurmClient := r.ClientMap.Get(controllerKey); slurmClient != nil {
-		return slurmClient, nil
-	}
-	gone, err := isSlurmControllerGone(ctx, r.Client, controllerKey)
-	if err != nil {
-		return nil, err
-	}
-	if !gone {
-		return nil, fmt.Errorf("no Slurm client in ClientMap for controller %s", controllerKey)
-	}
-	log.FromContext(ctx).Info("Slurm Controller not found, skipping dynamic node cleanup", "slurmController", controllerKey)
-	return nil, nil
+func (r *JobTeardownReconciler) slurmClientForCleanup(
+	ctx context.Context,
+	js *jobsetv1alpha2.JobSet,
+	wm *k8sbridgev1alpha1.WorkloadMixing,
+) (slurmclient.Client, error) {
+	return resolveSlurmClientForJobSet(ctx, r.Client, r.ClientMap, js, wm)
 }
 
 // deriveNodeNames derives dynamic slurmd node names directly from the Kubernetes JobSet

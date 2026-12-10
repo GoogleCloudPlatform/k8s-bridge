@@ -26,6 +26,7 @@ import (
 	"time"
 
 	k8sbridgev1alpha1 "github.com/GoogleCloudPlatform/k8s-bridge/api/v1alpha1"
+	"github.com/GoogleCloudPlatform/k8s-bridge/internal/clientmap"
 	"github.com/GoogleCloudPlatform/k8s-bridge/internal/metrics"
 	slurmapi "github.com/SlinkyProject/slurm-client/api/v0044"
 	slurmclient "github.com/SlinkyProject/slurm-client/pkg/client"
@@ -37,6 +38,7 @@ import (
 	"k8s.io/client-go/util/retry"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/controller/controllerutil"
+	"sigs.k8s.io/controller-runtime/pkg/log"
 	jobsetv1alpha2 "sigs.k8s.io/jobset/api/jobset/v1alpha2"
 )
 
@@ -112,6 +114,15 @@ func slurmErrorMessages(err error) []string {
 func isJobSetOwnedByWM(js *jobsetv1alpha2.JobSet, wm *k8sbridgev1alpha1.WorkloadMixing) bool {
 	for _, owner := range js.OwnerReferences {
 		if owner.Kind == KindWorkloadMixing && owner.Name == wm.Name && (wm.UID == "" || owner.UID == wm.UID) {
+			return true
+		}
+	}
+	return false
+}
+
+func isJobSetOwnedByWMName(js *jobsetv1alpha2.JobSet, wmName string) bool {
+	for _, owner := range js.OwnerReferences {
+		if owner.Kind == KindWorkloadMixing && owner.Name == wmName {
 			return true
 		}
 	}
@@ -217,6 +228,59 @@ func removeJobSetFinalizer(ctx context.Context, c client.Client, js *jobsetv1alp
 		return fmt.Errorf("failed to remove finalizer from JobSet %s/%s: %w", js.Namespace, js.Name, err)
 	}
 	return nil
+}
+
+var errSlurmClientNotReady = errors.New("no Slurm client in ClientMap")
+
+func hasWorkloadMixingOwnerRef(js *jobsetv1alpha2.JobSet) bool {
+	for _, owner := range js.OwnerReferences {
+		if owner.Kind == KindWorkloadMixing {
+			return true
+		}
+	}
+	return false
+}
+
+// slurmControllerNameForJobSet prefers AnnotationSlurmController, falling back to wm for pre-upgrade JobSets.
+func slurmControllerNameForJobSet(js *jobsetv1alpha2.JobSet, wm *k8sbridgev1alpha1.WorkloadMixing) string {
+	if js == nil {
+		return ""
+	}
+	if name := js.Annotations[AnnotationSlurmController]; name != "" {
+		return name
+	}
+	if wm != nil && (!hasWorkloadMixingOwnerRef(js) || isJobSetOwnedByWM(js, wm)) {
+		return wm.Spec.ControllerRef.Name
+	}
+	return ""
+}
+
+// resolveSlurmClientForJobSet returns (nil, nil) if no controller exists or is recorded,
+// and wraps errSlurmClientNotReady if the Controller exists but ClientMap is not synced yet.
+func resolveSlurmClientForJobSet(
+	ctx context.Context,
+	c client.Reader,
+	clientMap *clientmap.ClientMap,
+	js *jobsetv1alpha2.JobSet,
+	wm *k8sbridgev1alpha1.WorkloadMixing,
+) (slurmclient.Client, error) {
+	controllerName := slurmControllerNameForJobSet(js, wm)
+	if controllerName == "" || clientMap == nil {
+		return nil, nil
+	}
+	controllerKey := types.NamespacedName{Namespace: js.Namespace, Name: controllerName}
+	if slurmClient := clientMap.Get(controllerKey); slurmClient != nil {
+		return slurmClient, nil
+	}
+	gone, err := isSlurmControllerGone(ctx, c, controllerKey)
+	if err != nil {
+		return nil, err
+	}
+	if gone {
+		log.FromContext(ctx).Info("Slurm Controller not found, skipping Slurm cleanup", "slurmController", controllerKey)
+		return nil, nil
+	}
+	return nil, fmt.Errorf("%w for controller %s", errSlurmClientNotReady, controllerKey)
 }
 
 // isSlurmControllerGone reports whether the Slurm Controller CR identified by key no longer exists.
