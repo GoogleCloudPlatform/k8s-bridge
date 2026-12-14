@@ -306,6 +306,9 @@ func TestJobTeardownReconciler_HandleTeardown_Reasons(t *testing.T) {
 						LabelSlurmJobID:     "102",
 						LabelSlurmPartition: testBatchPartition,
 					},
+					OwnerReferences: []metav1.OwnerReference{
+						{Kind: KindWorkloadMixing, Name: reconWmName},
+					},
 				},
 			}
 			fakeClient := fake.NewClientBuilder().WithScheme(scheme).WithObjects(wm, js).Build()
@@ -354,6 +357,9 @@ func TestJobTeardownReconciler_HandleTeardown_AlreadyDeleted(t *testing.T) {
 			Namespace:         testNamespace,
 			DeletionTimestamp: &now,
 			Finalizers:        []string{testFinalizer},
+			OwnerReferences: []metav1.OwnerReference{
+				{Kind: KindWorkloadMixing, Name: reconWmName},
+			},
 		},
 	}
 	fakeClient := fake.NewClientBuilder().WithScheme(scheme).WithObjects(js).Build()
@@ -422,6 +428,9 @@ func TestJobTeardownReconciler_HandleTeardown_ParentWorkloadMixingNotFound(t *te
 				LabelSlurmJobID:     "104",
 				LabelSlurmPartition: testBatchPartition,
 			},
+			OwnerReferences: []metav1.OwnerReference{
+				{Kind: KindWorkloadMixing, Name: "non-existent-wm"},
+			},
 		},
 	}
 
@@ -477,6 +486,9 @@ func TestJobTeardownReconciler_HandleTeardown_ParentWorkloadMixingTransientError
 			Labels: map[string]string{
 				LabelSlurmJobID:     "105",
 				LabelSlurmPartition: testBatchPartition,
+			},
+			OwnerReferences: []metav1.OwnerReference{
+				{Kind: KindWorkloadMixing, Name: reconWmName},
 			},
 		},
 	}
@@ -913,6 +925,9 @@ func TestJobTeardownReconciler_HandleTeardown_DynamicNodeCleanup_NotFoundIgnored
 				LabelSlurmJobID:     "101",
 				LabelSlurmPartition: testBatchPartition,
 			},
+			OwnerReferences: []metav1.OwnerReference{
+				{Kind: KindWorkloadMixing, Name: reconWmName},
+			},
 		},
 		Spec: jobsetv1alpha2.JobSetSpec{
 			ReplicatedJobs: []jobsetv1alpha2.ReplicatedJob{
@@ -996,6 +1011,9 @@ func TestJobTeardownReconciler_HandleTeardown_DynamicNodeCleanup_ErrorPropagated
 				LabelSlurmJobID:     "101",
 				LabelSlurmPartition: testBatchPartition,
 			},
+			OwnerReferences: []metav1.OwnerReference{
+				{Kind: KindWorkloadMixing, Name: reconWmName},
+			},
 		},
 		Spec: jobsetv1alpha2.JobSetSpec{
 			ReplicatedJobs: []jobsetv1alpha2.ReplicatedJob{
@@ -1078,6 +1096,9 @@ func TestJobTeardownReconciler_HandleTeardown_DynamicNodeCleanup_WhenAlreadyDele
 			Namespace:         testNamespace,
 			DeletionTimestamp: &now,
 			Finalizers:        []string{FinalizerJobSet},
+			OwnerReferences: []metav1.OwnerReference{
+				{Kind: KindWorkloadMixing, Name: reconWmName},
+			},
 		},
 		Spec: jobsetv1alpha2.JobSetSpec{
 			ReplicatedJobs: []jobsetv1alpha2.ReplicatedJob{
@@ -1174,6 +1195,11 @@ func TestJobTeardownReconciler_HandleTeardown_MissingSlurmClient(t *testing.T) {
 				withNamespace(testNamespace).
 				withFinalizers(FinalizerJobSet).
 				withSlurmdReplicas(1).
+				withOwnerReference(metav1.OwnerReference{
+					Kind: KindWorkloadMixing,
+					Name: wm.Name,
+					UID:  wm.UID,
+				}).
 				build()
 
 			fakeClient := fake.NewClientBuilder().WithScheme(scheme).WithObjects(append([]client.Object{wm, js}, tc.extraObjs...)...).Build()
@@ -1351,6 +1377,9 @@ func TestJobTeardownReconciler_HandleTeardown_ReconciliationTimeoutShortCircuits
 			Labels: map[string]string{
 				LabelSlurmJobID:     "101",
 				LabelSlurmPartition: testBatchPartition,
+			},
+			OwnerReferences: []metav1.OwnerReference{
+				{Kind: KindWorkloadMixing, Name: reconWmName},
 			},
 		},
 		Spec: jobsetv1alpha2.JobSetSpec{
@@ -1536,6 +1565,11 @@ func TestJobTeardownReconciler_HandleTeardown_ControllerAnnotation(t *testing.T)
 			withFinalizers(FinalizerJobSet).
 			withSlurmdReplicas(1).
 			withAnnotations(map[string]string{AnnotationSlurmController: origCtrl}).
+			withOwnerReference(metav1.OwnerReference{
+				Kind: KindWorkloadMixing,
+				Name: reconWmName,
+				UID:  origUID,
+			}).
 			build()
 
 		fakeClient := fake.NewClientBuilder().WithScheme(scheme).WithObjects(ctrlCR, js).Build()
@@ -1625,4 +1659,49 @@ func TestJobTeardownReconciler_HandleTeardown_ControllerAnnotation(t *testing.T)
 			}
 		})
 	}
+
+	t.Run("skips teardown when JobSet has no WorkloadMixing OwnerReference", func(t *testing.T) {
+		scheme := runtime.NewScheme()
+		_ = corev1.AddToScheme(scheme)
+		_ = k8sbridgev1alpha1.AddToScheme(scheme)
+		_ = jobsetv1alpha2.AddToScheme(scheme)
+		_ = slinkyv1beta1.AddToScheme(scheme)
+
+		wm := newTestWorkloadMixing(reconWmName, origCtrl, "", "")
+		wm.UID = origUID
+		js := newTestJobSet(testJobSet101Name).
+			withNamespace(testNamespace).
+			withFinalizers(FinalizerJobSet).
+			withSlurmdReplicas(1).
+			withAnnotations(map[string]string{AnnotationSlurmController: origCtrl}).
+			build()
+
+		fakeClient := fake.NewClientBuilder().WithScheme(scheme).WithObjects(wm, js).Build()
+		origSlurm := &utils.SlurmClient{}
+		cm := clientmap.NewClientMap()
+		cm.Add(t.Context(), types.NamespacedName{Namespace: testNamespace, Name: origCtrl}, origSlurm)
+
+		reconciler := &JobTeardownReconciler{
+			Client:    fakeClient,
+			ClientMap: cm,
+		}
+
+		ev := slurmtypes.SlurmJobTeardownEvent{
+			JobID:          "101",
+			WorkloadMixing: client.ObjectKeyFromObject(wm),
+			Partition:      testBatchPartition,
+			Reason:         metrics.ReasonJobCompleted,
+		}
+
+		if err := reconciler.handleTeardown(t.Context(), ev); err != nil {
+			t.Fatalf("handleTeardown() error = %v, want nil", err)
+		}
+		if len(origSlurm.GetDeletedNodes()) != 0 {
+			t.Errorf("Expected no deleted nodes for unowned JobSet, got %v", origSlurm.GetDeletedNodes())
+		}
+		want := jobSetState{Exists: true, Deleting: false, Finalizers: []string{FinalizerJobSet}}
+		if diff := cmp.Diff(want, getJobSetState(t, fakeClient, client.ObjectKeyFromObject(js)), cmpopts.EquateEmpty()); diff != "" {
+			t.Errorf("JobSet state mismatch (-want +got):\n%s", diff)
+		}
+	})
 }

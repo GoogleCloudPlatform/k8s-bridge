@@ -643,6 +643,13 @@ func TestResolveSlurmClientForJobSet(t *testing.T) {
 			wantClient: nil,
 		},
 		{
+			name:       "returns nil without error for pre-upgrade JobSet with no WorkloadMixing OwnerReference",
+			js:         makeJS("", ""),
+			wm:         makeWM(origUID, origCtrl),
+			registered: map[string]slurmclient.Client{origCtrl: origClient},
+			wantClient: nil,
+		},
+		{
 			name:        "returns errSlurmClientNotReady when annotated Controller CR exists but client is missing",
 			js:          makeJS(origCtrl, origUID),
 			wm:          nil,

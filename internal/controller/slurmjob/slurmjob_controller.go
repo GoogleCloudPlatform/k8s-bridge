@@ -405,7 +405,8 @@ func (r *SlurmJobReconciler) fetchState(ctx context.Context, namespace, wmName, 
 	jsKey := types.NamespacedName{Name: jobSetNameForJobID(jobID), Namespace: namespace}
 	if err := r.Get(ctx, jsKey, existingJS); err == nil {
 		if isJobSetDeleting(existingJS) &&
-			isJobSetOwnedByWM(existingJS, &k8sbridgev1alpha1.WorkloadMixing{ObjectMeta: metav1.ObjectMeta{Name: wmName}}) &&
+			!isJobSetFinalized(existingJS) &&
+			isJobSetOwnedByWMName(existingJS, wmName) &&
 			!isJobSetOwnedByWM(existingJS, wm) {
 			return slurmJobState{WM: wm, FinalizeDeletingJobSet: true}, ReconciliationDone, nil
 		}
@@ -469,21 +470,21 @@ func (r *SlurmJobReconciler) releaseFinalizerForDeletingJobSet(
 	if err := r.Get(ctx, key, js); err != nil {
 		return ctrl.Result{}, client.IgnoreNotFound(err)
 	}
-	if !isJobSetDeleting(js) {
+	if !isJobSetDeleting(js) || isJobSetFinalized(js) {
 		return ctrl.Result{}, nil
 	}
-	if !isJobSetOwnedByWM(js, &k8sbridgev1alpha1.WorkloadMixing{ObjectMeta: metav1.ObjectMeta{Name: wmName}}) {
+	if !isJobSetOwnedByWMName(js, wmName) {
 		log.FromContext(ctx).V(1).Info("JobSet is not owned by this WorkloadMixing, skipping finalization", "jobSet", key.Name)
 		return ctrl.Result{}, nil
 	}
 	if wm == nil || !isJobSetOwnedByWM(js, wm) {
-		return r.cleanupDeletingJobSetWithoutOwner(ctx, js, jobID)
+		return r.cleanupDeletingJobSetWithoutOwnerWM(ctx, js, jobID)
 	}
 	return ctrl.Result{}, finalizeJobSet(ctx, r.Client, slurmClient, js, r.getSlurmCallTimeout())
 }
 
-// cleanupDeletingJobSetWithoutOwner cancels the active Slurm job and finalizes js via AnnotationSlurmController.
-func (r *SlurmJobReconciler) cleanupDeletingJobSetWithoutOwner(
+// cleanupDeletingJobSetWithoutOwnerWM cancels the active Slurm job and finalizes js via AnnotationSlurmController.
+func (r *SlurmJobReconciler) cleanupDeletingJobSetWithoutOwnerWM(
 	ctx context.Context,
 	js *jobsetv1alpha2.JobSet,
 	jobID string,
@@ -668,8 +669,8 @@ func (r *SlurmJobReconciler) reconcileActiveJob(
 		return ReconciliationDone, ctrl.Result{}, err
 	}
 	if existingJS != nil && !isJobSetOwnedByWM(existingJS, wm) {
-		if isJobSetDeleting(existingJS) && isJobSetOwnedByWM(existingJS, &k8sbridgev1alpha1.WorkloadMixing{ObjectMeta: metav1.ObjectMeta{Name: wm.Name}}) {
-			res, err := r.cleanupDeletingJobSetWithoutOwner(ctx, existingJS, jobID)
+		if isJobSetDeleting(existingJS) && !isJobSetFinalized(existingJS) && isJobSetOwnedByWMName(existingJS, wm.Name) {
+			res, err := r.cleanupDeletingJobSetWithoutOwnerWM(ctx, existingJS, jobID)
 			return ReconciliationDone, res, err
 		}
 		logger.V(1).Info("JobSet is not owned by this WorkloadMixing, skipping reconciliation", "jobSet", jobSetName)

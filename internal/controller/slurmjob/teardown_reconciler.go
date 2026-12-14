@@ -125,9 +125,9 @@ func (r *JobTeardownReconciler) handleTeardown(ctx context.Context, ev slurmtype
 		return fmt.Errorf("failed to get JobSet %s/%s: %w", ev.WorkloadMixing.Namespace, jobSetName, err)
 	}
 
-	// Skip JobSets owned by another WorkloadMixing (different controllers can share slurm-job-<jobID> names).
-	if hasWorkloadMixingOwnerRef(js) && !isJobSetOwnedByWMName(js, ev.WorkloadMixing.Name) {
-		logger.V(1).Info("JobSet is owned by a different WorkloadMixing, skipping teardown", "jobSet", jobSetName)
+	// Skip JobSets not owned by the event's WorkloadMixing (different controllers can share slurm-job-<jobID> names).
+	if !isJobSetOwnedByWMName(js, ev.WorkloadMixing.Name) {
+		logger.V(1).Info("JobSet is not owned by this WorkloadMixing, skipping teardown", "jobSet", jobSetName)
 		return nil
 	}
 
@@ -139,7 +139,7 @@ func (r *JobTeardownReconciler) handleTeardown(ctx context.Context, ev slurmtype
 		}
 		logger.V(1).Info("Parent WorkloadMixing not found, skipping event and gauge update")
 		wm = nil
-	} else if hasWorkloadMixingOwnerRef(js) && !isJobSetOwnedByWM(js, wm) {
+	} else if !isJobSetOwnedByWM(js, wm) {
 		logger.V(1).Info("Parent WorkloadMixing UID mismatch, skipping event and gauge update", "jobSet", jobSetName)
 		wm = nil
 	}

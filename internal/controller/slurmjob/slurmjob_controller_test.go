@@ -776,6 +776,20 @@ func TestReconcile_DeletingJobSet_FinalizerAndDynamicNodes(t *testing.T) {
 					build(),
 				wantJobSet: jobSetState{},
 			},
+			{
+				name: "skips Slurm cleanup when deleting JobSet is already finalized",
+				jobSet: newReconTestJobSet().
+					withSlurmdReplicas(1).
+					withFinalizers(metav1.FinalizerDeleteDependents).
+					withDeletionTimestamp().
+					build(),
+				job: newReconTestJob().
+					withJobState(slurmapi.V0044JobInfoJobStateRUNNING).
+					withHold(false).
+					withTranslatedJobMarkers().
+					build(),
+				wantJobSet: jobSetState{Exists: true, Deleting: true, Finalizers: []string{metav1.FinalizerDeleteDependents}},
+			},
 		}
 
 		for _, tc := range tests {

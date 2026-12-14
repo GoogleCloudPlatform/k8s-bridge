@@ -232,15 +232,6 @@ func removeJobSetFinalizer(ctx context.Context, c client.Client, js *jobsetv1alp
 
 var errSlurmClientNotReady = errors.New("no Slurm client in ClientMap")
 
-func hasWorkloadMixingOwnerRef(js *jobsetv1alpha2.JobSet) bool {
-	for _, owner := range js.OwnerReferences {
-		if owner.Kind == KindWorkloadMixing {
-			return true
-		}
-	}
-	return false
-}
-
 // slurmControllerNameForJobSet prefers AnnotationSlurmController, falling back to wm for pre-upgrade JobSets.
 func slurmControllerNameForJobSet(js *jobsetv1alpha2.JobSet, wm *k8sbridgev1alpha1.WorkloadMixing) string {
 	if js == nil {
@@ -249,7 +240,7 @@ func slurmControllerNameForJobSet(js *jobsetv1alpha2.JobSet, wm *k8sbridgev1alph
 	if name := js.Annotations[AnnotationSlurmController]; name != "" {
 		return name
 	}
-	if wm != nil && (!hasWorkloadMixingOwnerRef(js) || isJobSetOwnedByWM(js, wm)) {
+	if wm != nil && isJobSetOwnedByWM(js, wm) {
 		return wm.Spec.ControllerRef.Name
 	}
 	return ""
