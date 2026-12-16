@@ -28,10 +28,15 @@ import (
 	"sigs.k8s.io/controller-runtime/pkg/client"
 )
 
+const (
+	kueueAPIGroup   = "kueue.x-k8s.io"
+	kueueAPIVersion = "v1beta2"
+)
+
 // LocalQueueGVK is the GroupVersionKind for Kueue LocalQueue objects.
 var LocalQueueGVK = schema.GroupVersionKind{
-	Group:   "kueue.x-k8s.io",
-	Version: "v1beta2",
+	Group:   kueueAPIGroup,
+	Version: kueueAPIVersion,
 	Kind:    "LocalQueue",
 }
 
@@ -39,6 +44,20 @@ var LocalQueueGVK = schema.GroupVersionKind{
 func NewLocalQueueMeta() *metav1.PartialObjectMetadata {
 	obj := &metav1.PartialObjectMetadata{}
 	obj.SetGroupVersionKind(LocalQueueGVK)
+	return obj
+}
+
+// WorkloadPriorityClassGVK is the GroupVersionKind for Kueue WorkloadPriorityClass objects.
+var WorkloadPriorityClassGVK = schema.GroupVersionKind{
+	Group:   kueueAPIGroup,
+	Version: kueueAPIVersion,
+	Kind:    "WorkloadPriorityClass",
+}
+
+// NewWorkloadPriorityClassMeta returns a new PartialObjectMetadata initialized with WorkloadPriorityClassGVK.
+func NewWorkloadPriorityClassMeta() *metav1.PartialObjectMetadata {
+	obj := &metav1.PartialObjectMetadata{}
+	obj.SetGroupVersionKind(WorkloadPriorityClassGVK)
 	return obj
 }
 
@@ -125,6 +144,15 @@ func (r *RefResolver) GetLocalQueueMeta(ctx context.Context, namespace, name str
 		Name:      name,
 	}
 	if err := r.reader.Get(ctx, key, obj); err != nil {
+		return nil, err
+	}
+	return obj, nil
+}
+
+// GetWorkloadPriorityClassMeta fetches metadata for the named cluster-scoped Kueue WorkloadPriorityClass.
+func (r *RefResolver) GetWorkloadPriorityClassMeta(ctx context.Context, name string) (*metav1.PartialObjectMetadata, error) {
+	obj := NewWorkloadPriorityClassMeta()
+	if err := r.reader.Get(ctx, types.NamespacedName{Name: name}, obj); err != nil {
 		return nil, err
 	}
 	return obj, nil

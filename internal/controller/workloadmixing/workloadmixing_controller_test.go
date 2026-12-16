@@ -72,6 +72,14 @@ func newUnstructuredLocalQueue(namespace, name string) *unstructured.Unstructure
 	return lq
 }
 
+func newUnstructuredWorkloadPriorityClass(name string, value int64) *unstructured.Unstructured {
+	wpc := &unstructured.Unstructured{}
+	wpc.SetGroupVersionKind(refresolver.WorkloadPriorityClassGVK)
+	wpc.SetName(name)
+	wpc.Object["value"] = value
+	return wpc
+}
+
 func lookupWorkloadMixingAvailableGauge(namespace, name string) (float64, bool) {
 	ch := make(chan prometheus.Metric, 32)
 	go func() {
@@ -690,6 +698,8 @@ var _ = Describe("WorkloadMixing Controller", func() {
 					}
 					Expect(k8sClient.Create(ctx, restapiCR)).To(Succeed())
 					Expect(k8sClient.Create(ctx, newUnstructuredLocalQueue(resourceNamespace, resourceNamespace))).To(Succeed())
+					Expect(k8sClient.Create(ctx, newUnstructuredWorkloadPriorityClass("prod-high", 100))).To(Succeed())
+					Expect(k8sClient.Create(ctx, newUnstructuredWorkloadPriorityClass("batch-low", 10))).To(Succeed())
 
 					resource := &k8sbridgev1alpha1.WorkloadMixing{
 						ObjectMeta: metav1.ObjectMeta{
@@ -723,6 +733,8 @@ var _ = Describe("WorkloadMixing Controller", func() {
 				teardown: func(ctx context.Context) {
 					deleteCR(ctx)
 					_ = client.IgnoreNotFound(k8sClient.Delete(ctx, newUnstructuredLocalQueue(resourceNamespace, resourceNamespace)))
+					_ = client.IgnoreNotFound(k8sClient.Delete(ctx, newUnstructuredWorkloadPriorityClass("prod-high", 100)))
+					_ = client.IgnoreNotFound(k8sClient.Delete(ctx, newUnstructuredWorkloadPriorityClass("batch-low", 10)))
 				},
 				getRecorder: func() record.EventRecorder {
 					return record.NewFakeRecorder(10)
@@ -1367,6 +1379,247 @@ var _ = Describe("WorkloadMixing Controller", func() {
 			Eventually(func(g Gomega) {
 				assertWMState(g, metav1.ConditionFalse, rules.ReasonLocalQueueNotFound, "not found", 0.0)
 			}, timeout, pollInterval).Should(Succeed())
+		})
+	})
+
+	Context("When validating referenced WorkloadPriorityClass lifecycle with a running manager", func() {
+		It("tracks cross-namespace creation, field updates, terminating state, deletion, and recreation", func() {
+			const (
+				ns1           = "wpc-lifecycle-ns-1"
+				ns2           = "wpc-lifecycle-ns-2"
+				wm1Name       = "wm-1"
+				wm2Name       = "wm-2"
+				wmOmittedName = "wm-omitted"
+				missingPrio   = "missing-prio"
+				partGPU       = "gpu"
+				partCPU       = "cpu"
+				queueName     = "q1"
+				holdFinalizer = "test.k8s-bridge.x-k8s.io/hold-delete"
+				timeout       = 10 * time.Second
+				pollInterval  = 50 * time.Millisecond
+			)
+
+			namespaces := []string{ns1, ns2}
+			controllers := make([]*slinkyv1beta1.Controller, 0, len(namespaces))
+			restapis := make([]*slinkyv1beta1.RestApi, 0, len(namespaces))
+			localQueues := make([]*unstructured.Unstructured, 0, len(namespaces))
+
+			for _, nsName := range namespaces {
+				ns := &corev1.Namespace{ObjectMeta: metav1.ObjectMeta{Name: nsName}}
+				Expect(k8sClient.Create(ctx, ns)).To(Succeed())
+
+				controllerCR := &slinkyv1beta1.Controller{
+					ObjectMeta: metav1.ObjectMeta{
+						Name:      testSlurmClusterName,
+						Namespace: nsName,
+					},
+					Spec: slinkyv1beta1.ControllerSpec{
+						SlurmKeyRef: corev1.SecretKeySelector{
+							LocalObjectReference: corev1.LocalObjectReference{Name: testSlurmClusterName},
+							Key:                  keySlurm,
+						},
+						JwtKeyRef: &corev1.SecretKeySelector{
+							LocalObjectReference: corev1.LocalObjectReference{Name: testSlurmClusterName},
+							Key:                  keyJWT,
+						},
+					},
+				}
+				restapiCR := &slinkyv1beta1.RestApi{
+					ObjectMeta: metav1.ObjectMeta{
+						Name:      testSlurmClusterName + "-restapi",
+						Namespace: nsName,
+					},
+					Spec: slinkyv1beta1.RestApiSpec{
+						ControllerRef: corev1.LocalObjectReference{Name: testSlurmClusterName},
+					},
+				}
+				lqCR := newUnstructuredLocalQueue(nsName, queueName)
+
+				Expect(k8sClient.Create(ctx, controllerCR)).To(Succeed())
+				Expect(k8sClient.Create(ctx, restapiCR)).To(Succeed())
+				Expect(k8sClient.Create(ctx, lqCR)).To(Succeed())
+
+				controllers = append(controllers, controllerCR)
+				restapis = append(restapis, restapiCR)
+				localQueues = append(localQueues, lqCR)
+			}
+
+			DeferCleanup(func() {
+				wpcCleanup := newUnstructuredWorkloadPriorityClass(missingPrio, 100)
+				if err := k8sClient.Get(ctx, types.NamespacedName{Name: missingPrio}, wpcCleanup); err == nil {
+					if len(wpcCleanup.GetFinalizers()) > 0 {
+						wpcCleanup.SetFinalizers(nil)
+						Expect(k8sClient.Update(ctx, wpcCleanup)).To(Succeed())
+					}
+					Expect(client.IgnoreNotFound(k8sClient.Delete(ctx, wpcCleanup))).To(Succeed())
+				}
+
+				for _, wmKey := range []types.NamespacedName{
+					{Namespace: ns1, Name: wm1Name},
+					{Namespace: ns2, Name: wm2Name},
+					{Namespace: ns1, Name: wmOmittedName},
+				} {
+					wmCleanup := &k8sbridgev1alpha1.WorkloadMixing{
+						ObjectMeta: metav1.ObjectMeta{Name: wmKey.Name, Namespace: wmKey.Namespace},
+					}
+					Expect(client.IgnoreNotFound(k8sClient.Delete(ctx, wmCleanup))).To(Succeed())
+					metrics.DeleteWorkloadMixingMetrics(wmKey.Namespace, wmKey.Name)
+				}
+
+				for _, lqCR := range localQueues {
+					Expect(client.IgnoreNotFound(k8sClient.Delete(ctx, lqCR))).To(Succeed())
+				}
+				for _, restapiCR := range restapis {
+					Expect(client.IgnoreNotFound(k8sClient.Delete(ctx, restapiCR))).To(Succeed())
+				}
+				for _, controllerCR := range controllers {
+					Expect(client.IgnoreNotFound(k8sClient.Delete(ctx, controllerCR))).To(Succeed())
+				}
+			})
+
+			mgr, err := ctrl.NewManager(cfg, ctrl.Options{
+				Scheme:                 k8sClient.Scheme(),
+				Metrics:                metricsserver.Options{BindAddress: "0"},
+				HealthProbeBindAddress: "0",
+				Controller:             ctrlconfig.Controller{SkipNameValidation: ptr.To(true)},
+			})
+			Expect(err).NotTo(HaveOccurred())
+
+			reconciler := &WorkloadMixingReconciler{
+				Client: mgr.GetClient(),
+				Scheme: mgr.GetScheme(),
+			}
+			Expect(reconciler.SetupWithManager(mgr)).To(Succeed())
+
+			mgrCtx, mgrCancel := context.WithCancel(ctx)
+			mgrDone := make(chan struct{})
+			go func() {
+				defer GinkgoRecover()
+				defer close(mgrDone)
+				Expect(mgr.Start(mgrCtx)).To(Succeed())
+			}()
+			DeferCleanup(func() {
+				mgrCancel()
+				Eventually(mgrDone, timeout).Should(BeClosed())
+			})
+			Expect(mgr.GetCache().WaitForCacheSync(mgrCtx)).To(BeTrue())
+
+			assertWMState := func(g Gomega, namespace, name string, status metav1.ConditionStatus, reason, msgSubstr string, expectedGauge float64) {
+				wm := &k8sbridgev1alpha1.WorkloadMixing{}
+				g.Expect(k8sClient.Get(ctx, types.NamespacedName{Namespace: namespace, Name: name}, wm)).To(Succeed())
+				cond := meta.FindStatusCondition(wm.Status.Conditions, k8sbridgev1alpha1.ConditionTypeAvailable)
+				g.Expect(cond).NotTo(BeNil())
+				g.Expect(cond.ObservedGeneration).To(Equal(wm.Generation))
+				g.Expect(cond.Status).To(Equal(status))
+				g.Expect(cond.Reason).To(Equal(reason))
+				if msgSubstr != "" {
+					g.Expect(cond.Message).To(ContainSubstring(msgSubstr))
+				}
+				val, exists := lookupWorkloadMixingAvailableGauge(namespace, name)
+				g.Expect(exists).To(BeTrue())
+				g.Expect(val).To(Equal(expectedGauge))
+			}
+
+			// Step 1: Missing at WorkloadMixing create across two namespaces, while omitted class stays Available=True.
+			wm1 := &k8sbridgev1alpha1.WorkloadMixing{
+				ObjectMeta: metav1.ObjectMeta{Name: wm1Name, Namespace: ns1},
+				Spec: k8sbridgev1alpha1.WorkloadMixingSpec{
+					ControllerRef: corev1.LocalObjectReference{Name: testSlurmClusterName},
+					PartitionsMapping: []k8sbridgev1alpha1.PartitionMapping{
+						{Partition: partGPU, LocalQueue: queueName, WorkloadPriorityClass: missingPrio},
+					},
+				},
+			}
+			wm2 := &k8sbridgev1alpha1.WorkloadMixing{
+				ObjectMeta: metav1.ObjectMeta{Name: wm2Name, Namespace: ns2},
+				Spec: k8sbridgev1alpha1.WorkloadMixingSpec{
+					ControllerRef: corev1.LocalObjectReference{Name: testSlurmClusterName},
+					PartitionsMapping: []k8sbridgev1alpha1.PartitionMapping{
+						{Partition: partGPU, LocalQueue: queueName, WorkloadPriorityClass: missingPrio},
+					},
+				},
+			}
+			wmOmitted := &k8sbridgev1alpha1.WorkloadMixing{
+				ObjectMeta: metav1.ObjectMeta{Name: wmOmittedName, Namespace: ns1},
+				Spec: k8sbridgev1alpha1.WorkloadMixingSpec{
+					ControllerRef: corev1.LocalObjectReference{Name: testSlurmClusterName},
+					PartitionsMapping: []k8sbridgev1alpha1.PartitionMapping{
+						{Partition: partCPU, LocalQueue: queueName},
+					},
+				},
+			}
+			Expect(k8sClient.Create(ctx, wm1)).To(Succeed())
+			Expect(k8sClient.Create(ctx, wm2)).To(Succeed())
+			Expect(k8sClient.Create(ctx, wmOmitted)).To(Succeed())
+
+			Eventually(func(g Gomega) {
+				assertWMState(g, ns1, wm1Name, metav1.ConditionFalse, rules.ReasonWorkloadPriorityClassNotFound,
+					`WorkloadPriorityClass "missing-prio" not found (partition: "gpu")`, 0.0)
+				assertWMState(g, ns2, wm2Name, metav1.ConditionFalse, rules.ReasonWorkloadPriorityClassNotFound,
+					`WorkloadPriorityClass "missing-prio" not found (partition: "gpu")`, 0.0)
+				assertWMState(g, ns1, wmOmittedName, metav1.ConditionTrue, ReasonReconciled, "", 1.0)
+			}, timeout, pollInterval).Should(Succeed())
+
+			// Step 2: Create cluster-scoped WorkloadPriorityClass with a dummy finalizer -> fan-out flips both namespaces to Available=True.
+			wpc := newUnstructuredWorkloadPriorityClass(missingPrio, 100)
+			wpc.SetFinalizers([]string{holdFinalizer})
+			Expect(k8sClient.Create(ctx, wpc)).To(Succeed())
+			Eventually(func(g Gomega) {
+				assertWMState(g, ns1, wm1Name, metav1.ConditionTrue, ReasonReconciled, "", 1.0)
+				assertWMState(g, ns2, wm2Name, metav1.ConditionTrue, ReasonReconciled, "", 1.0)
+			}, timeout, pollInterval).Should(Succeed())
+
+			// Step 3: Update top-level fields -> both WMs stay Available=True even when Reconcile runs directly against updated cached metadata.
+			wpc.Object["description"] = "updated"
+			wpc.Object["value"] = int64(200)
+			Expect(k8sClient.Update(ctx, wpc)).To(Succeed())
+
+			Eventually(func(g Gomega) {
+				cachedWPC := refresolver.NewWorkloadPriorityClassMeta()
+				g.Expect(mgr.GetClient().Get(ctx, types.NamespacedName{Name: missingPrio}, cachedWPC)).To(Succeed())
+				g.Expect(cachedWPC.ResourceVersion).To(Equal(wpc.GetResourceVersion()))
+			}, timeout, pollInterval).Should(Succeed())
+
+			_, err = reconciler.Reconcile(ctx, reconcile.Request{NamespacedName: types.NamespacedName{Namespace: ns1, Name: wm1Name}})
+			Expect(err).NotTo(HaveOccurred())
+			_, err = reconciler.Reconcile(ctx, reconcile.Request{NamespacedName: types.NamespacedName{Namespace: ns2, Name: wm2Name}})
+			Expect(err).NotTo(HaveOccurred())
+			assertWMState(Default, ns1, wm1Name, metav1.ConditionTrue, ReasonReconciled, "", 1.0)
+			assertWMState(Default, ns2, wm2Name, metav1.ConditionTrue, ReasonReconciled, "", 1.0)
+
+			// Step 4: Delete while held by finalizer -> DeletionTimestamp transition flips both WMs to Available=False ("is being deleted").
+			Expect(k8sClient.Delete(ctx, wpc)).To(Succeed())
+			Eventually(func(g Gomega) {
+				assertWMState(g, ns1, wm1Name, metav1.ConditionFalse, rules.ReasonWorkloadPriorityClassNotFound, "is being deleted", 0.0)
+				assertWMState(g, ns2, wm2Name, metav1.ConditionFalse, rules.ReasonWorkloadPriorityClassNotFound, "is being deleted", 0.0)
+			}, timeout, pollInterval).Should(Succeed())
+			assertWMState(Default, ns1, wmOmittedName, metav1.ConditionTrue, ReasonReconciled, "", 1.0)
+
+			// Step 5: Remove finalizer -> DeleteEvent updates message to "not found"; recreating returns both WMs to Available=True.
+			fetchedWPC := newUnstructuredWorkloadPriorityClass(missingPrio, 100)
+			Expect(k8sClient.Get(ctx, types.NamespacedName{Name: missingPrio}, fetchedWPC)).To(Succeed())
+			fetchedWPC.SetFinalizers(nil)
+			Expect(k8sClient.Update(ctx, fetchedWPC)).To(Succeed())
+
+			Eventually(func(g Gomega) {
+				assertWMState(g, ns1, wm1Name, metav1.ConditionFalse, rules.ReasonWorkloadPriorityClassNotFound, "not found", 0.0)
+				assertWMState(g, ns2, wm2Name, metav1.ConditionFalse, rules.ReasonWorkloadPriorityClassNotFound, "not found", 0.0)
+			}, timeout, pollInterval).Should(Succeed())
+
+			recreatedWPC := newUnstructuredWorkloadPriorityClass(missingPrio, 100)
+			Expect(k8sClient.Create(ctx, recreatedWPC)).To(Succeed())
+			Eventually(func(g Gomega) {
+				assertWMState(g, ns1, wm1Name, metav1.ConditionTrue, ReasonReconciled, "", 1.0)
+				assertWMState(g, ns2, wm2Name, metav1.ConditionTrue, ReasonReconciled, "", 1.0)
+			}, timeout, pollInterval).Should(Succeed())
+
+			// Step 6: Delete finalizer-free WorkloadPriorityClass -> direct DeleteEvent flips both WMs to Available=False.
+			Expect(k8sClient.Delete(ctx, recreatedWPC)).To(Succeed())
+			Eventually(func(g Gomega) {
+				assertWMState(g, ns1, wm1Name, metav1.ConditionFalse, rules.ReasonWorkloadPriorityClassNotFound, "not found", 0.0)
+				assertWMState(g, ns2, wm2Name, metav1.ConditionFalse, rules.ReasonWorkloadPriorityClassNotFound, "not found", 0.0)
+			}, timeout, pollInterval).Should(Succeed())
+			assertWMState(Default, ns1, wmOmittedName, metav1.ConditionTrue, ReasonReconciled, "", 1.0)
 		})
 	})
 })

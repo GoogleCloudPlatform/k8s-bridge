@@ -347,19 +347,25 @@ var _ = Describe("Manager", func() {
 				Verify()
 		})
 
-		It("should hold Slurm job while referenced LocalQueue is missing and admit it once created", func() {
+		It("should hold Slurm job until referenced LocalQueue and WorkloadPriorityClass exist", func() {
 			const (
 				wmName    = "workloadmixing-template"
 				queueName = "deferred-e2e-queue"
+				prioName  = "deferred-e2e-prio"
 			)
 
-			By("ensuring no leftover deferred LocalQueue exists")
+			By("ensuring no leftover deferred LocalQueue or WorkloadPriorityClass exists")
 			preCleanLQCmd := exec.Command("kubectl", "delete", "localqueue", queueName,
-				"-n", slurmNamespace, "--ignore-not-found", "--wait=true")
+				"-n", slurmNamespace, "--ignore-not-found", "--wait=true", "--timeout=2m")
 			_, err := utils.Run(preCleanLQCmd)
 			Expect(err).NotTo(HaveOccurred())
 
-			By("applying WorkloadMixing referencing a missing LocalQueue")
+			preCleanWPCCmd := exec.Command("kubectl", "delete", "workloadpriorityclass", prioName,
+				"--ignore-not-found", "--wait=true", "--timeout=2m")
+			_, err = utils.Run(preCleanWPCCmd)
+			Expect(err).NotTo(HaveOccurred())
+
+			By("applying WorkloadMixing referencing missing LocalQueue and WorkloadPriorityClass")
 			projectDir, err := utils.GetProjectDir()
 			Expect(err).NotTo(HaveOccurred())
 			templateBytes, err := os.ReadFile(
@@ -368,7 +374,8 @@ var _ = Describe("Manager", func() {
 			Expect(err).NotTo(HaveOccurred())
 
 			origManifest := string(templateBytes)
-			manifest := strings.Replace(origManifest, "localQueue: test-local-queue", "localQueue: "+queueName, 1)
+			manifest := strings.ReplaceAll(origManifest, "localQueue: test-local-queue",
+				"localQueue: "+queueName+"\n      workloadPriorityClass: "+prioName)
 			Expect(manifest).NotTo(Equal(origManifest), "expected template to reference test-local-queue")
 
 			applyWMCmd := exec.Command("kubectl", "apply", "--server-side", "--force-conflicts", "-f", "-")
@@ -388,21 +395,36 @@ var _ = Describe("Manager", func() {
 				if _, delErr := utils.Run(delLQCmd); delErr != nil {
 					utils.WarnError(delErr)
 				}
+
+				delWPCCmd := exec.Command("kubectl", "delete", "workloadpriorityclass", prioName,
+					"--ignore-not-found")
+				if _, delErr := utils.Run(delWPCCmd); delErr != nil {
+					utils.WarnError(delErr)
+				}
 			})
 
-			expectAvailableStatus := func(expected string) {
+			expectAvailableCondition := func(expectedStatusReason string, expectedMsgSubstrs ...string) {
 				Eventually(func(g Gomega) {
 					cmd := exec.Command("kubectl", "get", "workloadmixing", wmName, "-n", slurmNamespace,
 						"-o", "jsonpath={.status.conditions[?(@.type=='Available')].status}:"+
-							"{.status.conditions[?(@.type=='Available')].reason}")
+							"{.status.conditions[?(@.type=='Available')].reason}|"+
+							"{.status.conditions[?(@.type=='Available')].message}")
 					output, runErr := utils.Run(cmd)
 					g.Expect(runErr).NotTo(HaveOccurred())
-					g.Expect(output).To(Equal(expected))
+					statusReason, msg, _ := strings.Cut(output, "|")
+					g.Expect(statusReason).To(Equal(expectedStatusReason))
+					for _, substr := range expectedMsgSubstrs {
+						g.Expect(msg).To(ContainSubstring(substr))
+					}
 				}, 2*time.Minute, time.Second).Should(Succeed())
 			}
 
 			By("verifying WorkloadMixing reports Available=False with Reason=LocalQueueNotFound")
-			expectAvailableStatus("False:LocalQueueNotFound")
+			expectAvailableCondition(
+				"False:LocalQueueNotFound",
+				fmt.Sprintf("LocalQueue %q not found", queueName),
+				fmt.Sprintf("WorkloadPriorityClass %q not found", prioName),
+			)
 
 			By("submitting a Slurm batch job while WorkloadMixing is unavailable")
 			jobID := utils.NewBatchJobBuilder(slurmNamespace).
@@ -413,18 +435,22 @@ var _ = Describe("Manager", func() {
 			jobSetName := fmt.Sprintf("slurm-job-%s", jobID)
 			nodeName := fmt.Sprintf("%s-slurmd-0-0", jobSetName)
 
-			By("verifying the job stays held with auto-hold marker and no JobSet is created")
-			Consistently(func(g Gomega) {
-				js, queryErr := utils.QuerySlurmJobState(slurmNamespace, jobID)
-				g.Expect(queryErr).NotTo(HaveOccurred())
-				g.Expect(js.JobState).To(Equal("PENDING"))
-				g.Expect(js.Reason).To(Equal("JobHeldUser"))
-				g.Expect(js.Comment).To(ContainSubstring(slurmjob.AutoHoldMarker))
+			expectJobHeldWithoutJobSet := func() {
+				Consistently(func(g Gomega) {
+					js, queryErr := utils.QuerySlurmJobState(slurmNamespace, jobID)
+					g.Expect(queryErr).NotTo(HaveOccurred())
+					g.Expect(js.JobState).To(Equal("PENDING"))
+					g.Expect(js.Reason).To(Equal("JobHeldUser"))
+					g.Expect(js.Comment).To(ContainSubstring(slurmjob.AutoHoldMarker))
 
-				uid, uidErr := utils.JobSetUID(jobSetName, slurmNamespace)
-				g.Expect(uidErr).NotTo(HaveOccurred())
-				g.Expect(uid).To(BeEmpty())
-			}, 3*utils.E2EPollInterval, time.Second).Should(Succeed())
+					uid, uidErr := utils.JobSetUID(jobSetName, slurmNamespace)
+					g.Expect(uidErr).NotTo(HaveOccurred())
+					g.Expect(uid).To(BeEmpty())
+				}, 3*utils.E2EPollInterval, time.Second).Should(Succeed())
+			}
+
+			By("verifying the job stays held with auto-hold marker and no JobSet is created")
+			expectJobHeldWithoutJobSet()
 
 			By("creating the missing LocalQueue in slurm namespace")
 			lqManifest := fmt.Sprintf(`apiVersion: kueue.x-k8s.io/v1beta2
@@ -440,8 +466,29 @@ spec:
 			_, err = utils.Run(applyLQCmd)
 			Expect(err).NotTo(HaveOccurred())
 
+			By("verifying WorkloadMixing transitions to Available=False with Reason=WorkloadPriorityClassNotFound")
+			expectAvailableCondition(
+				"False:WorkloadPriorityClassNotFound",
+				fmt.Sprintf("WorkloadPriorityClass %q not found", prioName),
+			)
+
+			By("verifying the job stays held while referenced WorkloadPriorityClass is still missing")
+			expectJobHeldWithoutJobSet()
+
+			By("creating the missing cluster-scoped WorkloadPriorityClass")
+			wpcManifest := fmt.Sprintf(`apiVersion: kueue.x-k8s.io/v1beta2
+kind: WorkloadPriorityClass
+metadata:
+  name: %s
+value: 50
+`, prioName)
+			applyWPCCmd := exec.Command("kubectl", "apply", "-f", "-")
+			applyWPCCmd.Stdin = strings.NewReader(wpcManifest)
+			_, err = utils.Run(applyWPCCmd)
+			Expect(err).NotTo(HaveOccurred())
+
 			By("verifying WorkloadMixing transitions to Available=True with Reason=Reconciled")
-			expectAvailableStatus("True:Reconciled")
+			expectAvailableCondition("True:Reconciled")
 
 			By("verifying the previously held Slurm job completes and tears down cleanly")
 			utils.WaitForSlurmJobCompletion(slurmNamespace, jobID, 3*time.Minute)

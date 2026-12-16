@@ -44,6 +44,7 @@ const (
 	testRestAPIName     = "slurm-restapi"
 	testWMName          = "wm-test"
 	testFinalizer       = "test-finalizer"
+	testPriorityClass   = "prod-high"
 )
 
 func newPartitionWM(namespace, name, controller string, createdAt time.Time, partitions ...string) *k8sbridgev1alpha1.WorkloadMixing {
@@ -92,10 +93,16 @@ func newLocalQueueMeta(namespace, name string) *metav1.PartialObjectMetadata {
 	return lq
 }
 
+func newWorkloadPriorityClassMeta(name string) *metav1.PartialObjectMetadata {
+	wpc := refresolver.NewWorkloadPriorityClassMeta()
+	wpc.Name = name
+	return wpc
+}
+
 func TestGetRules(t *testing.T) {
 	defaultRules := GetRules()
-	if len(defaultRules) != 4 {
-		t.Fatalf("expected 4 default rules, got %d", len(defaultRules))
+	if len(defaultRules) != 5 {
+		t.Fatalf("expected 5 default rules, got %d", len(defaultRules))
 	}
 	if _, ok := defaultRules[0].(SlurmControllerRule); !ok {
 		t.Errorf("expected rule[0] to be SlurmControllerRule, got %T", defaultRules[0])
@@ -108,6 +115,9 @@ func TestGetRules(t *testing.T) {
 	}
 	if _, ok := defaultRules[3].(LocalQueueRule); !ok {
 		t.Errorf("expected rule[3] to be LocalQueueRule, got %T", defaultRules[3])
+	}
+	if _, ok := defaultRules[4].(WorkloadPriorityClassRule); !ok {
+		t.Errorf("expected rule[4] to be WorkloadPriorityClassRule, got %T", defaultRules[4])
 	}
 	for i, r := range defaultRules {
 		if _, ok := r.(WatchableRule); !ok {
@@ -896,6 +906,296 @@ func TestLocalQueueRule_Watch(t *testing.T) {
 		t.Error("expected Matches to return false for empty eventObj name even when wm has empty localQueue")
 	}
 	if w.Matches(newLocalQueueMeta(testNamespace, "q1"), emptyWM) {
+		t.Error("expected Matches to return false for empty partitionsMapping")
+	}
+}
+
+func TestWorkloadPriorityClassRule_Validate(t *testing.T) {
+	ctx := context.Background()
+	scheme := newTestScheme(t)
+
+	newWM := func(mappings ...k8sbridgev1alpha1.PartitionMapping) *k8sbridgev1alpha1.WorkloadMixing {
+		return &k8sbridgev1alpha1.WorkloadMixing{
+			ObjectMeta: metav1.ObjectMeta{
+				Name:      testWMName,
+				Namespace: testNamespace,
+			},
+			Spec: k8sbridgev1alpha1.WorkloadMixingSpec{
+				ControllerRef:     corev1.LocalObjectReference{Name: testControllerName},
+				PartitionsMapping: mappings,
+			},
+		}
+	}
+
+	t.Run("returns nil and makes zero Get calls when partitionsMapping is empty", func(t *testing.T) {
+		getCalls := 0
+		c := fake.NewClientBuilder().WithScheme(scheme).WithInterceptorFuncs(interceptor.Funcs{
+			Get: func(ctx context.Context, cl client.WithWatch, key client.ObjectKey, obj client.Object, opts ...client.GetOption) error {
+				getCalls++
+				return cl.Get(ctx, key, obj, opts...)
+			},
+		}).Build()
+
+		failure, err := (WorkloadPriorityClassRule{}).Validate(ctx, c, newWM())
+		if err != nil {
+			t.Fatalf("unexpected error: %v", err)
+		}
+		if failure != nil {
+			t.Fatalf("expected nil ValidationFailure, got %+v", failure)
+		}
+		if getCalls != 0 {
+			t.Errorf("expected 0 Get calls, got %d", getCalls)
+		}
+	})
+
+	t.Run("returns nil and makes zero Get calls when all partitions omit workloadPriorityClass", func(t *testing.T) {
+		getCalls := 0
+		c := fake.NewClientBuilder().WithScheme(scheme).WithInterceptorFuncs(interceptor.Funcs{
+			Get: func(ctx context.Context, cl client.WithWatch, key client.ObjectKey, obj client.Object, opts ...client.GetOption) error {
+				getCalls++
+				return cl.Get(ctx, key, obj, opts...)
+			},
+		}).Build()
+
+		wm := newWM(
+			k8sbridgev1alpha1.PartitionMapping{Partition: "p1", LocalQueue: "q1"},
+			k8sbridgev1alpha1.PartitionMapping{Partition: "p2", LocalQueue: "q2", WorkloadPriorityClass: ""},
+		)
+		failure, err := (WorkloadPriorityClassRule{}).Validate(ctx, c, wm)
+		if err != nil {
+			t.Fatalf("unexpected error: %v", err)
+		}
+		if failure != nil {
+			t.Fatalf("expected nil ValidationFailure, got %+v", failure)
+		}
+		if getCalls != 0 {
+			t.Errorf("expected 0 Get calls, got %d", getCalls)
+		}
+	})
+
+	t.Run("skips omitted entries and validates existing non-terminating priority classes", func(t *testing.T) {
+		getCalls := 0
+		c := fake.NewClientBuilder().WithScheme(scheme).
+			WithObjects(newWorkloadPriorityClassMeta(testPriorityClass)).
+			WithInterceptorFuncs(interceptor.Funcs{
+				Get: func(ctx context.Context, cl client.WithWatch, key client.ObjectKey, obj client.Object, opts ...client.GetOption) error {
+					getCalls++
+					return cl.Get(ctx, key, obj, opts...)
+				},
+			}).Build()
+
+		wm := newWM(
+			k8sbridgev1alpha1.PartitionMapping{Partition: "p1", LocalQueue: "q1", WorkloadPriorityClass: ""},
+			k8sbridgev1alpha1.PartitionMapping{Partition: "p2", LocalQueue: "q1", WorkloadPriorityClass: testPriorityClass},
+		)
+		failure, err := (WorkloadPriorityClassRule{}).Validate(ctx, c, wm)
+		if err != nil {
+			t.Fatalf("unexpected error: %v", err)
+		}
+		if failure != nil {
+			t.Fatalf("expected nil ValidationFailure, got %+v", failure)
+		}
+		if getCalls != 1 {
+			t.Errorf("expected 1 Get call, got %d", getCalls)
+		}
+	})
+
+	t.Run("deduplicates Get calls when multiple partitions reference the same priority class", func(t *testing.T) {
+		getCalls := 0
+		c := fake.NewClientBuilder().WithScheme(scheme).
+			WithObjects(newWorkloadPriorityClassMeta(testPriorityClass)).
+			WithInterceptorFuncs(interceptor.Funcs{
+				Get: func(ctx context.Context, cl client.WithWatch, key client.ObjectKey, obj client.Object, opts ...client.GetOption) error {
+					getCalls++
+					return cl.Get(ctx, key, obj, opts...)
+				},
+			}).Build()
+
+		wm := newWM(
+			k8sbridgev1alpha1.PartitionMapping{Partition: "p1", LocalQueue: "q1", WorkloadPriorityClass: testPriorityClass},
+			k8sbridgev1alpha1.PartitionMapping{Partition: "p2", LocalQueue: "q2", WorkloadPriorityClass: testPriorityClass},
+		)
+		failure, err := (WorkloadPriorityClassRule{}).Validate(ctx, c, wm)
+		if err != nil {
+			t.Fatalf("unexpected error: %v", err)
+		}
+		if failure != nil {
+			t.Fatalf("expected nil ValidationFailure, got %+v", failure)
+		}
+		if getCalls != 1 {
+			t.Errorf("expected 1 Get call for deduplicated priority class, got %d", getCalls)
+		}
+	})
+
+	t.Run("returns WorkloadPriorityClassNotFound when referenced priority class is missing", func(t *testing.T) {
+		c := fake.NewClientBuilder().WithScheme(scheme).Build()
+		wm := newWM(k8sbridgev1alpha1.PartitionMapping{Partition: "p1", LocalQueue: "q1", WorkloadPriorityClass: "missing-prio"})
+
+		failure, err := (WorkloadPriorityClassRule{}).Validate(ctx, c, wm)
+		if err != nil {
+			t.Fatalf("unexpected error: %v", err)
+		}
+		if failure == nil {
+			t.Fatal("expected ValidationFailure, got nil")
+		}
+		if failure.Reason != ReasonWorkloadPriorityClassNotFound {
+			t.Errorf("expected reason %q, got %q", ReasonWorkloadPriorityClassNotFound, failure.Reason)
+		}
+		expectedMsg := `WorkloadPriorityClass "missing-prio" not found (partition: "p1")`
+		if failure.Message != expectedMsg {
+			t.Errorf("expected message %q, got %q", expectedMsg, failure.Message)
+		}
+	})
+
+	t.Run("returns WorkloadPriorityClassNotFound when priority class has DeletionTimestamp set", func(t *testing.T) {
+		now := metav1.NewTime(time.Now())
+		terminatingWPC := newWorkloadPriorityClassMeta("terminating-prio")
+		terminatingWPC.DeletionTimestamp = &now
+		terminatingWPC.Finalizers = []string{testFinalizer}
+
+		c := fake.NewClientBuilder().WithScheme(scheme).WithObjects(terminatingWPC).Build()
+		wm := newWM(k8sbridgev1alpha1.PartitionMapping{Partition: "p1", LocalQueue: "q1", WorkloadPriorityClass: "terminating-prio"})
+
+		failure, err := (WorkloadPriorityClassRule{}).Validate(ctx, c, wm)
+		if err != nil {
+			t.Fatalf("unexpected error: %v", err)
+		}
+		if failure == nil {
+			t.Fatal("expected ValidationFailure for terminating WorkloadPriorityClass, got nil")
+		}
+		if failure.Reason != ReasonWorkloadPriorityClassNotFound {
+			t.Errorf("expected reason %q, got %q", ReasonWorkloadPriorityClassNotFound, failure.Reason)
+		}
+		expectedMsg := `WorkloadPriorityClass "terminating-prio" is being deleted (partition: "p1")`
+		if failure.Message != expectedMsg {
+			t.Errorf("expected message %q, got %q", expectedMsg, failure.Message)
+		}
+	})
+
+	t.Run("formats multiple missing and terminating priority classes deterministically in partitionsMapping order", func(t *testing.T) {
+		now := metav1.NewTime(time.Now())
+		terminatingPrio1 := newWorkloadPriorityClassMeta("prio1")
+		terminatingPrio1.DeletionTimestamp = &now
+		terminatingPrio1.Finalizers = []string{testFinalizer}
+
+		c := fake.NewClientBuilder().WithScheme(scheme).WithObjects(terminatingPrio1).Build()
+		wm := newWM(
+			k8sbridgev1alpha1.PartitionMapping{Partition: "p0", LocalQueue: "q1", WorkloadPriorityClass: ""},
+			k8sbridgev1alpha1.PartitionMapping{Partition: "p3", LocalQueue: "q1", WorkloadPriorityClass: "prio2"},
+			k8sbridgev1alpha1.PartitionMapping{Partition: "p1", LocalQueue: "q1", WorkloadPriorityClass: "prio1"},
+			k8sbridgev1alpha1.PartitionMapping{Partition: "p2", LocalQueue: "q1", WorkloadPriorityClass: "prio2"},
+		)
+
+		failure, err := (WorkloadPriorityClassRule{}).Validate(ctx, c, wm)
+		if err != nil {
+			t.Fatalf("unexpected error: %v", err)
+		}
+		if failure == nil {
+			t.Fatal("expected ValidationFailure, got nil")
+		}
+		if failure.Reason != ReasonWorkloadPriorityClassNotFound {
+			t.Errorf("expected reason %q, got %q", ReasonWorkloadPriorityClassNotFound, failure.Reason)
+		}
+		expectedMsg := `WorkloadPriorityClass "prio2" not found (partitions: "p3", "p2"); WorkloadPriorityClass "prio1" is being deleted (partition: "p1")`
+		if failure.Message != expectedMsg {
+			t.Errorf("expected message %q, got %q", expectedMsg, failure.Message)
+		}
+	})
+
+	t.Run("propagates transient client Get error without returning partial failure", func(t *testing.T) {
+		expectedErr := errors.New("apiserver timeout")
+		c := fake.NewClientBuilder().WithScheme(scheme).WithInterceptorFuncs(interceptor.Funcs{
+			Get: func(ctx context.Context, cl client.WithWatch, key client.ObjectKey, obj client.Object, opts ...client.GetOption) error {
+				if key.Name == "err-prio" {
+					return expectedErr
+				}
+				return cl.Get(ctx, key, obj, opts...)
+			},
+		}).Build()
+
+		wm := newWM(
+			k8sbridgev1alpha1.PartitionMapping{Partition: "p1", LocalQueue: "q1", WorkloadPriorityClass: "missing-prio"},
+			k8sbridgev1alpha1.PartitionMapping{Partition: "p2", LocalQueue: "q1", WorkloadPriorityClass: "err-prio"},
+		)
+		failure, err := (WorkloadPriorityClassRule{}).Validate(ctx, c, wm)
+		if !errors.Is(err, expectedErr) {
+			t.Fatalf("expected error %v, got %v", expectedErr, err)
+		}
+		if failure != nil {
+			t.Errorf("expected nil failure on client error, got %+v", failure)
+		}
+	})
+}
+
+func TestWorkloadPriorityClassRule_Watch(t *testing.T) {
+	w := (WorkloadPriorityClassRule{}).Watch()
+	if w == nil {
+		t.Fatal("expected non-nil RuleWatch")
+	}
+
+	metaObj, ok := w.Object.(*metav1.PartialObjectMetadata)
+	if !ok {
+		t.Fatalf("expected Watch Object to be *metav1.PartialObjectMetadata, got %T", w.Object)
+	}
+	if metaObj.GroupVersionKind() != refresolver.WorkloadPriorityClassGVK {
+		t.Errorf("expected Watch Object GVK %v, got %v", refresolver.WorkloadPriorityClassGVK, metaObj.GroupVersionKind())
+	}
+
+	if len(w.Opts) != 2 {
+		t.Fatalf("expected 2 Watch Opts, got %d", len(w.Opts))
+	}
+	if w.Opts[0] != builder.OnlyMetadata {
+		t.Errorf("expected Watch Opts[0] to be builder.OnlyMetadata, got %#v", w.Opts[0])
+	}
+	if _, ok := w.Opts[1].(builder.Predicates); !ok {
+		t.Errorf("expected Watch Opts[1] to be builder.Predicates, got %T", w.Opts[1])
+	}
+
+	wmNS1 := &k8sbridgev1alpha1.WorkloadMixing{
+		ObjectMeta: metav1.ObjectMeta{
+			Name:      testWMName,
+			Namespace: testNamespace,
+		},
+		Spec: k8sbridgev1alpha1.WorkloadMixingSpec{
+			PartitionsMapping: []k8sbridgev1alpha1.PartitionMapping{
+				{Partition: "p0", LocalQueue: "q1", WorkloadPriorityClass: ""},
+				{Partition: "p1", LocalQueue: "q1", WorkloadPriorityClass: testPriorityClass},
+			},
+		},
+	}
+	wmNS2 := &k8sbridgev1alpha1.WorkloadMixing{
+		ObjectMeta: metav1.ObjectMeta{
+			Name:      testWMName,
+			Namespace: otherNamespace,
+		},
+		Spec: k8sbridgev1alpha1.WorkloadMixingSpec{
+			PartitionsMapping: []k8sbridgev1alpha1.PartitionMapping{
+				{Partition: "p0", LocalQueue: "q1", WorkloadPriorityClass: ""},
+				{Partition: "p1", LocalQueue: "q1", WorkloadPriorityClass: testPriorityClass},
+			},
+		},
+	}
+	emptyWM := &k8sbridgev1alpha1.WorkloadMixing{
+		ObjectMeta: metav1.ObjectMeta{
+			Name:      testWMName,
+			Namespace: testNamespace,
+		},
+	}
+
+	matchingEvent := newWorkloadPriorityClassMeta(testPriorityClass)
+	if !w.Matches(matchingEvent, wmNS1) {
+		t.Error("expected Matches to return true for referenced WorkloadPriorityClass in testNamespace")
+	}
+	if !w.Matches(matchingEvent, wmNS2) {
+		t.Error("expected Matches to return true for referenced WorkloadPriorityClass in otherNamespace")
+	}
+	if w.Matches(newWorkloadPriorityClassMeta("unreferenced-prio"), wmNS1) {
+		t.Error("expected Matches to return false for unreferenced WorkloadPriorityClass")
+	}
+	if w.Matches(newWorkloadPriorityClassMeta(""), wmNS1) {
+		t.Error("expected Matches to return false for empty eventObj name even when wm has omitted workloadPriorityClass")
+	}
+	if w.Matches(matchingEvent, emptyWM) {
 		t.Error("expected Matches to return false for empty partitionsMapping")
 	}
 }
