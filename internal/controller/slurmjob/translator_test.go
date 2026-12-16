@@ -2311,3 +2311,39 @@ func TestTranslateSlurmJobToJobSet_MemoryOption(t *testing.T) {
 		})
 	}
 }
+
+func TestTranslateSlurmJobToJobSet_ControllerAnnotation(t *testing.T) {
+	translator := NewJobSetTranslator()
+	wmSpec := getTestWMSpec()
+	longControllerName := strings.Repeat("a", 70) // exceeds Kubernetes's 63-char label value limit
+
+	tests := []struct {
+		name           string
+		controllerName string
+		want           map[string]string
+	}{
+		{
+			name:           "records controller name in JobSet annotation",
+			controllerName: testSlurmName,
+			want: map[string]string{
+				wantAnnotationSlurmController: testSlurmName,
+			},
+		},
+		{
+			name:           "supports controller names longer than 63 characters",
+			controllerName: longControllerName,
+			want: map[string]string{
+				wantAnnotationSlurmController: longControllerName,
+			},
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			controller := getTestController()
+			controller.Name = tt.controllerName
+			obj, err := translator.Translate(newTestJob().build(), wmSpec, controller)
+			verifyJobSet(t, obj, err, "123", 1, withAnnotations(tt.want))
+		})
+	}
+}
