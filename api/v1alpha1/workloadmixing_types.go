@@ -113,10 +113,12 @@ type WorkloadMixingSpec struct {
 	// PodTemplate is an optional template for the Pods that will be created.
 	// The CPU and memory limits of the slurmd container are the maximum node size.
 	// k8s-bridge cancels a Slurm job that needs more on one node. For each job, it sets
-	// the slurmd requests and limits and the pod-level resources. Without the
-	// PodLevelResources feature, set CPU and memory limits on all containers.
+	// the slurmd requests and limits. Every non-slurmd container and init container must
+	// set CPU and memory limits so kubelet enforces Pod-level cgroup limits.
 	// +kubebuilder:validation:XValidation:rule="!has(self.spec) || !has(self.spec.restartPolicy) || self.spec.restartPolicy in ['', 'Never', 'OnFailure']",message="podTemplate.spec.restartPolicy must be 'Never' or 'OnFailure'"
 	// +kubebuilder:validation:XValidation:rule="!has(self.spec) || !has(self.spec.containers) || self.spec.containers.all(c, c.name != 'slurmd' || (has(c.image) && size(c.image) > 0))",message="slurmd container image must not be empty when specified"
+	// +kubebuilder:validation:XValidation:rule="!has(self.spec) || !has(self.spec.containers) || self.spec.containers.all(c, c.name == 'slurmd' || (has(c.resources) && has(c.resources.limits) && 'cpu' in c.resources.limits && 'memory' in c.resources.limits))",message="non-slurmd containers in podTemplate must set cpu and memory limits"
+	// +kubebuilder:validation:XValidation:rule="!has(self.spec) || !has(self.spec.initContainers) || self.spec.initContainers.all(c, has(c.resources) && has(c.resources.limits) && 'cpu' in c.resources.limits && 'memory' in c.resources.limits)",message="initContainers in podTemplate must set cpu and memory limits"
 	// +optional
 	PodTemplate *corev1.PodTemplateSpec `json:"podTemplate,omitempty"`
 
