@@ -80,7 +80,7 @@ func (r *SlurmClientReconciler) Reconcile(ctx context.Context, req ctrl.Request)
 		if apierrors.IsNotFound(err) {
 			logger.Info("Controller deleted, removing from ClientMap")
 			r.ClientMap.Remove(req.NamespacedName)
-			metrics.DeleteSlurmClientMetrics(req.Name)
+			metrics.DeleteSlurmClientMetrics(req.Namespace, req.Name)
 			return ctrl.Result{}, nil
 		}
 		return ctrl.Result{}, err
@@ -93,10 +93,10 @@ func (r *SlurmClientReconciler) Reconcile(ctx context.Context, req ctrl.Request)
 				logger.Info("RestApi not found for Controller, removing from ClientMap")
 				r.ClientMap.Remove(req.NamespacedName)
 			}
-			metrics.SetSlurmClientStatus(req.Name, false)
+			metrics.SetSlurmClientStatus(req.Namespace, req.Name, false)
 			return ctrl.Result{}, nil
 		}
-		metrics.SetSlurmClientStatus(req.Name, false)
+		metrics.SetSlurmClientStatus(req.Namespace, req.Name, false)
 		return ctrl.Result{}, err
 	}
 
@@ -115,7 +115,7 @@ func (r *SlurmClientReconciler) Reconcile(ctx context.Context, req ctrl.Request)
 
 	if isTokenFresh && isServerCorrect && isTokenValid {
 		logger.V(1).Info("Active token is fresh and server is unchanged, skipping regeneration", "expiration", expiration)
-		metrics.SetSlurmClientStatus(req.Name, true)
+		metrics.SetSlurmClientStatus(req.Namespace, req.Name, true)
 		// Requeue for the remaining duration before expiration minus staleness buffer
 		requeueTime := time.Until(expiration) - StalenessBuffer
 		return ctrl.Result{RequeueAfter: requeueTime}, nil
@@ -130,13 +130,13 @@ func (r *SlurmClientReconciler) Reconcile(ctx context.Context, req ctrl.Request)
 	// Token is stale or client doesn't exist, sign new token
 	token, expiresAt, refresh, err := slurmjwt.GenerateToken(ctx, r.Client, controllerCR.Namespace, controllerCR.Name)
 	if err != nil {
-		metrics.SetSlurmClientStatus(req.Name, false)
+		metrics.SetSlurmClientStatus(req.Namespace, req.Name, false)
 		return ctrl.Result{}, err
 	}
 	if token == "" {
 		// Missing secret or token data
 		logger.Info("Slurm JWT signing key is empty or missing, requeuing", "requeueAfter", 10*time.Second)
-		metrics.SetSlurmClientStatus(req.Name, false)
+		metrics.SetSlurmClientStatus(req.Namespace, req.Name, false)
 		return ctrl.Result{RequeueAfter: 10 * time.Second}, nil
 	}
 
@@ -157,12 +157,12 @@ func (r *SlurmClientReconciler) Reconcile(ctx context.Context, req ctrl.Request)
 	}
 	newClient, err := r.NewClient(config, options)
 	if err != nil {
-		metrics.SetSlurmClientStatus(req.Name, false)
+		metrics.SetSlurmClientStatus(req.Namespace, req.Name, false)
 		return ctrl.Result{}, err
 	}
 
 	r.ClientMap.AddWithExpiration(ctx, req.NamespacedName, newClient, expiresAt)
-	metrics.SetSlurmClientStatus(req.Name, true)
+	metrics.SetSlurmClientStatus(req.Namespace, req.Name, true)
 	logger.Info("Configured Slurm client", "server", server, "expiresAt", expiresAt, "refreshAfter", refresh)
 
 	return ctrl.Result{RequeueAfter: refresh}, nil

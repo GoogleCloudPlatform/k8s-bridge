@@ -22,9 +22,44 @@ import (
 
 	slinkyv1beta1 "github.com/SlinkyProject/slurm-operator/api/v1beta1"
 	corev1 "k8s.io/api/core/v1"
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/runtime/schema"
 	"k8s.io/apimachinery/pkg/types"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 )
+
+const (
+	kueueAPIGroup   = "kueue.x-k8s.io"
+	kueueAPIVersion = "v1beta2"
+)
+
+// LocalQueueGVK is the GroupVersionKind for Kueue LocalQueue objects.
+var LocalQueueGVK = schema.GroupVersionKind{
+	Group:   kueueAPIGroup,
+	Version: kueueAPIVersion,
+	Kind:    "LocalQueue",
+}
+
+// NewLocalQueueMeta returns a new PartialObjectMetadata initialized with LocalQueueGVK.
+func NewLocalQueueMeta() *metav1.PartialObjectMetadata {
+	obj := &metav1.PartialObjectMetadata{}
+	obj.SetGroupVersionKind(LocalQueueGVK)
+	return obj
+}
+
+// WorkloadPriorityClassGVK is the GroupVersionKind for Kueue WorkloadPriorityClass objects.
+var WorkloadPriorityClassGVK = schema.GroupVersionKind{
+	Group:   kueueAPIGroup,
+	Version: kueueAPIVersion,
+	Kind:    "WorkloadPriorityClass",
+}
+
+// NewWorkloadPriorityClassMeta returns a new PartialObjectMetadata initialized with WorkloadPriorityClassGVK.
+func NewWorkloadPriorityClassMeta() *metav1.PartialObjectMetadata {
+	obj := &metav1.PartialObjectMetadata{}
+	obj.SetGroupVersionKind(WorkloadPriorityClassGVK)
+	return obj
+}
 
 // RefResolver provides helper methods for resolving Kubernetes object references.
 type RefResolver struct {
@@ -99,4 +134,26 @@ func (r *RefResolver) GetRestapisForController(ctx context.Context, controller *
 	}
 
 	return out, nil
+}
+
+// GetLocalQueueMeta fetches metadata for the named Kueue LocalQueue in the given namespace.
+func (r *RefResolver) GetLocalQueueMeta(ctx context.Context, namespace, name string) (*metav1.PartialObjectMetadata, error) {
+	obj := NewLocalQueueMeta()
+	key := types.NamespacedName{
+		Namespace: namespace,
+		Name:      name,
+	}
+	if err := r.reader.Get(ctx, key, obj); err != nil {
+		return nil, err
+	}
+	return obj, nil
+}
+
+// GetWorkloadPriorityClassMeta fetches metadata for the named cluster-scoped Kueue WorkloadPriorityClass.
+func (r *RefResolver) GetWorkloadPriorityClassMeta(ctx context.Context, name string) (*metav1.PartialObjectMetadata, error) {
+	obj := NewWorkloadPriorityClassMeta()
+	if err := r.reader.Get(ctx, types.NamespacedName{Name: name}, obj); err != nil {
+		return nil, err
+	}
+	return obj, nil
 }

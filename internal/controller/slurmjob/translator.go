@@ -44,6 +44,7 @@ const (
 	LabelSlurmJobID             = "k8s-bridge.x-k8s.io/slurm-job-id"
 	LabelSlurmJobName           = "k8s-bridge.x-k8s.io/slurm-job-name"
 	LabelSlurmPartition         = "k8s-bridge.x-k8s.io/slurm-partition"
+	AnnotationSlurmController   = "k8s-bridge.x-k8s.io/slurm-controller"
 	LabelKueueQueue             = "kueue.x-k8s.io/queue-name"
 	LabelKueuePriorityClass     = "kueue.x-k8s.io/priority-class"
 	GRESGPU                     = "gpu"
@@ -177,6 +178,12 @@ func (t *JobSetTranslator) Translate(
 		return nil, nil // Skip
 	}
 
+	// 1a. Parse PodTemplate annotations passed via Slurm --extra
+	extraAnnotations, err := parseExtraAnnotations(ptr.Deref(job.Extra, ""))
+	if err != nil {
+		return nil, fmt.Errorf("invalid --extra: %w", err)
+	}
+
 	// 2. Resolve Replicas (requested node count)
 	replicas, err := resolveReplicas(job)
 	if err != nil {
@@ -211,6 +218,10 @@ func (t *JobSetTranslator) Translate(
 		podTemplate = buildPodTemplate(jobIDStr, sanitizedJobName, resources, gresInfo.NodeSelectors)
 	}
 
+	if err := applyExtraAnnotations(&podTemplate.ObjectMeta, extraAnnotations); err != nil {
+		return nil, fmt.Errorf("invalid PodTemplate annotations: %w", err)
+	}
+
 	// 6. Set pod-level resources
 	setPodLevelResources(&podTemplate.Spec)
 
@@ -239,7 +250,8 @@ func (t *JobSetTranslator) Translate(
 		"nodeSelectors", podTemplate.Spec.NodeSelector,
 		"confServer", confServer)
 
-	return buildJobSet(jobIDStr, replicas, maxRestarts, labels, podTemplate), nil
+	annotations := buildJobSetAnnotations(controller.Name)
+	return buildJobSet(jobIDStr, replicas, maxRestarts, labels, annotations, podTemplate), nil
 }
 
 // resolveMaxRestarts returns the JobSet restart budget for a Slurm job.
@@ -524,6 +536,11 @@ func isExplicitUserOrAdminHold(stateReason string) bool {
 	return stateReason == ReasonJobHeldUser || stateReason == ReasonJobHeldAdmin
 }
 
+// hasAutoHoldMarker reports whether comment has the AutoHoldMarker added by hack/job_submit.lua.
+func hasAutoHoldMarker(comment string) bool {
+	return strings.Contains(comment, AutoHoldMarker)
+}
+
 func isJobExplicitlyHeld(job *slurmclienttypes.V0044JobInfo) bool {
 	if job == nil {
 		return false
@@ -539,7 +556,7 @@ func isJobExplicitlyHeld(job *slurmclienttypes.V0044JobInfo) bool {
 		return true
 	}
 	if stateReason == ReasonJobHeldUser {
-		return !strings.Contains(ptr.Deref(job.Comment, ""), AutoHoldMarker)
+		return !hasAutoHoldMarker(ptr.Deref(job.Comment, ""))
 	}
 	return false
 }
@@ -605,11 +622,21 @@ func buildPodTemplate(jobIDStr, sanitizedJobName string, resources corev1.Resour
 	}
 }
 
+func buildJobSetAnnotations(controllerName string) map[string]string {
+	if controllerName == "" {
+		return nil
+	}
+	return map[string]string{
+		AnnotationSlurmController: controllerName,
+	}
+}
+
 func buildJobSet(
 	jobIDStr string,
 	replicas int32,
 	maxRestarts int32,
 	labels map[string]string,
+	annotations map[string]string,
 	podTemplate corev1.PodTemplateSpec,
 ) *jobsetv1alpha2.JobSet {
 	jobSetName := jobSetNameForJobID(jobIDStr)
@@ -632,9 +659,10 @@ func buildJobSet(
 
 	return &jobsetv1alpha2.JobSet{
 		ObjectMeta: metav1.ObjectMeta{
-			Name:       jobSetName,
-			Labels:     labels,
-			Finalizers: []string{FinalizerJobSet},
+			Name:        jobSetName,
+			Labels:      labels,
+			Annotations: annotations,
+			Finalizers:  []string{FinalizerJobSet},
 		},
 		Spec: jobsetv1alpha2.JobSetSpec{
 			Suspend: ptr.To(true),
@@ -1228,7 +1256,10 @@ func injectSlurmVolumes(podSpec *corev1.PodSpec, controller *slinkyv1beta1.Contr
 
 var dynamicNodeFeatureRegex = regexp.MustCompile(`^[a-zA-Z0-9_-]+$`)
 
+// LINT.IfChange(unique_feature_prefix)
 const UniqueFeaturePrefix = "k8s-id-"
+
+// LINT.ThenChange(api/v1alpha1/workloadmixing_types.go:unique_feature_prefix)
 
 // slurmdManagedEnvNames are the env vars that appendSlurmdArgs sets on the
 // slurmd container. A pod template value with one of these names is dropped.

@@ -28,11 +28,13 @@ const (
 	metricNamespace = "k8s_bridge"
 
 	// Label names.
-	labelController     = "controller"
-	labelWorkloadMixing = "workload_mixing"
-	labelPartition      = "partition"
-	labelStatus         = "status"
-	labelReason         = "reason"
+	labelWorkloadMixingNamespace = "workload_mixing_namespace"
+	labelControllerNamespace     = "controller_namespace"
+	labelController              = "controller"
+	labelWorkloadMixing          = "workload_mixing"
+	labelPartition               = "partition"
+	labelStatus                  = "status"
+	labelReason                  = "reason"
 
 	// Status constants for job synchronization outcomes.
 	StatusSuccess = "success"
@@ -41,13 +43,16 @@ const (
 	// Reason constants for job synchronization.
 	ReasonJobSetCreated    = "jobset_created"
 	ReasonTranslationError = "translation_error"
-	ReasonJobSetCompleted  = "jobset_completed"
-	ReasonJobSetFailed     = "jobset_failed"
-	ReasonSlurmUpdateError = "slurm_update_error"
-	ReasonJobCompleted     = "job_completed"
-	ReasonJobFailed        = "job_failed"
-	ReasonJobCancelled     = "job_cancelled"
-	ReasonJobOrphaned      = "job_orphaned"
+	// ReasonJobSetAdmissionRejected is recorded when the API server or an admission webhook
+	// (for example Kueue's JobSet validating webhook) permanently rejects JobSet creation.
+	ReasonJobSetAdmissionRejected = "jobset_admission_rejected"
+	ReasonJobSetCompleted         = "jobset_completed"
+	ReasonJobSetFailed            = "jobset_failed"
+	ReasonSlurmUpdateError        = "slurm_update_error"
+	ReasonJobCompleted            = "job_completed"
+	ReasonJobFailed               = "job_failed"
+	ReasonJobCancelled            = "job_cancelled"
+	ReasonJobOrphaned             = "job_orphaned"
 )
 
 var (
@@ -59,7 +64,7 @@ var (
 			Help:      "Duration of Slurm poller cycles in seconds.",
 			Buckets:   []float64{.005, .01, .025, .05, .1, .25, .5, 1, 2.5, 5, 10, 30, 60},
 		},
-		[]string{labelController},
+		[]string{labelControllerNamespace, labelController},
 	)
 
 	// SlurmPollerErrors tracks cumulative errors encountered during Slurm poller cycles.
@@ -69,7 +74,7 @@ var (
 			Name:      "slurm_poller_errors_total",
 			Help:      "Total number of errors encountered during Slurm poller cycles.",
 		},
-		[]string{labelController},
+		[]string{labelControllerNamespace, labelController},
 	)
 
 	// SlurmClientStatus reflects the connectivity and health status of the Slurm REST client.
@@ -79,7 +84,7 @@ var (
 			Name:      "slurm_client_status",
 			Help:      "Health and connectivity status of the Slurm REST client (1 for connected/healthy, 0 for disconnected/error).",
 		},
-		[]string{labelController},
+		[]string{labelControllerNamespace, labelController},
 	)
 
 	// JobsDiscovered tracks cumulative incoming pending Slurm jobs discovered.
@@ -89,7 +94,7 @@ var (
 			Name:      "jobs_discovered_total",
 			Help:      "Total number of pending Slurm jobs discovered.",
 		},
-		[]string{labelWorkloadMixing, labelPartition},
+		[]string{labelWorkloadMixingNamespace, labelWorkloadMixing, labelPartition},
 	)
 
 	// JobsSync tracks cumulative job synchronization attempts and outcomes.
@@ -99,7 +104,7 @@ var (
 			Name:      "jobs_sync_total",
 			Help:      "Total number of job synchronization attempts and outcomes.",
 		},
-		[]string{labelStatus, labelReason, labelWorkloadMixing, labelPartition},
+		[]string{labelStatus, labelReason, labelWorkloadMixingNamespace, labelWorkloadMixing, labelPartition},
 	)
 
 	// JobTranslationDuration tracks latency of converting Slurm jobs to Kubernetes JobSets.
@@ -110,7 +115,7 @@ var (
 			Help:      "Duration of Slurm job to JobSet translation in seconds.",
 			Buckets:   []float64{.001, .005, .01, .025, .05, .1, .25, .5, 1, 2.5, 5},
 		},
-		[]string{labelWorkloadMixing, labelPartition},
+		[]string{labelWorkloadMixingNamespace, labelWorkloadMixing, labelPartition},
 	)
 
 	// ActiveJobs tracks the current number of in-flight managed Slurm jobs.
@@ -120,7 +125,7 @@ var (
 			Name:      "active_jobs",
 			Help:      "Current number of in-flight managed Slurm jobs.",
 		},
-		[]string{labelWorkloadMixing, labelPartition},
+		[]string{labelWorkloadMixingNamespace, labelWorkloadMixing, labelPartition},
 	)
 
 	// ActiveWorkloadMixings tracks the total count of active WorkloadMixing custom resources.
@@ -132,6 +137,16 @@ var (
 		},
 	)
 
+	// WorkloadMixingAvailable reflects the effective availability of a WorkloadMixing custom resource.
+	WorkloadMixingAvailable = prometheus.NewGaugeVec(
+		prometheus.GaugeOpts{
+			Namespace: metricNamespace,
+			Name:      "workload_mixing_available",
+			Help:      "Availability status of a WorkloadMixing custom resource (1 when Available=True for the current generation, 0 otherwise).",
+		},
+		[]string{labelWorkloadMixingNamespace, labelWorkloadMixing},
+	)
+
 	// TrackedPartitions tracks the count of Slurm partitions configured and tracked per WorkloadMixing CR.
 	TrackedPartitions = prometheus.NewGaugeVec(
 		prometheus.GaugeOpts{
@@ -139,7 +154,7 @@ var (
 			Name:      "tracked_partitions",
 			Help:      "Number of Slurm partitions actively configured and tracked per WorkloadMixing CR.",
 		},
-		[]string{labelWorkloadMixing},
+		[]string{labelWorkloadMixingNamespace, labelWorkloadMixing},
 	)
 
 	// DroppedEvents tracks cumulative events dropped due to channel buffer saturation.
@@ -149,7 +164,7 @@ var (
 			Name:      "dropped_events_total",
 			Help:      "Total number of events dropped due to channel buffer saturation.",
 		},
-		[]string{labelWorkloadMixing},
+		[]string{labelWorkloadMixingNamespace, labelWorkloadMixing},
 	)
 
 	// EventsQueueDepth tracks the current depth of the poller event channel queue.
@@ -172,6 +187,7 @@ func init() {
 		JobTranslationDuration,
 		ActiveJobs,
 		ActiveWorkloadMixings,
+		WorkloadMixingAvailable,
 		TrackedPartitions,
 		DroppedEvents,
 		EventsQueueDepth,
@@ -179,42 +195,42 @@ func init() {
 }
 
 // RecordPollerDuration observes poller cycle duration in seconds.
-func RecordPollerDuration(controller string, duration time.Duration) {
-	SlurmPollerDuration.WithLabelValues(controller).Observe(duration.Seconds())
+func RecordPollerDuration(namespace, controller string, duration time.Duration) {
+	SlurmPollerDuration.WithLabelValues(namespace, controller).Observe(duration.Seconds())
 }
 
 // RecordPollerError increments the poller error counter.
-func RecordPollerError(controller string) {
-	SlurmPollerErrors.WithLabelValues(controller).Inc()
+func RecordPollerError(namespace, controller string) {
+	SlurmPollerErrors.WithLabelValues(namespace, controller).Inc()
 }
 
 // SetSlurmClientStatus sets the Slurm client connectivity gauge (1 for healthy, 0 for unhealthy).
-func SetSlurmClientStatus(controller string, healthy bool) {
+func SetSlurmClientStatus(namespace, controller string, healthy bool) {
 	val := 0.0
 	if healthy {
 		val = 1.0
 	}
-	SlurmClientStatus.WithLabelValues(controller).Set(val)
+	SlurmClientStatus.WithLabelValues(namespace, controller).Set(val)
 }
 
 // RecordJobDiscovered increments the discovered jobs counter.
-func RecordJobDiscovered(workloadMixing, partition string) {
-	JobsDiscovered.WithLabelValues(workloadMixing, partition).Inc()
+func RecordJobDiscovered(namespace, workloadMixing, partition string) {
+	JobsDiscovered.WithLabelValues(namespace, workloadMixing, partition).Inc()
 }
 
 // RecordJobSync increments the job sync counter with status and reason.
-func RecordJobSync(status, reason, workloadMixing, partition string) {
-	JobsSync.WithLabelValues(status, reason, workloadMixing, partition).Inc()
+func RecordJobSync(status, reason, namespace, workloadMixing, partition string) {
+	JobsSync.WithLabelValues(status, reason, namespace, workloadMixing, partition).Inc()
 }
 
 // RecordJobTranslationDuration observes job translation latency.
-func RecordJobTranslationDuration(workloadMixing, partition string, duration time.Duration) {
-	JobTranslationDuration.WithLabelValues(workloadMixing, partition).Observe(duration.Seconds())
+func RecordJobTranslationDuration(namespace, workloadMixing, partition string, duration time.Duration) {
+	JobTranslationDuration.WithLabelValues(namespace, workloadMixing, partition).Observe(duration.Seconds())
 }
 
 // SetActiveJobs sets the active jobs gauge for a workload mixing and partition.
-func SetActiveJobs(workloadMixing, partition string, count int) {
-	ActiveJobs.WithLabelValues(workloadMixing, partition).Set(float64(count))
+func SetActiveJobs(namespace, workloadMixing, partition string, count int) {
+	ActiveJobs.WithLabelValues(namespace, workloadMixing, partition).Set(float64(count))
 }
 
 // SetActiveWorkloadMixings sets the active WorkloadMixing resource count.
@@ -222,14 +238,25 @@ func SetActiveWorkloadMixings(count int) {
 	ActiveWorkloadMixings.Set(float64(count))
 }
 
+// SetWorkloadMixingAvailable sets the availability gauge for a WorkloadMixing CR
+// (1 when Available=True for the current generation, 0 otherwise).
+func SetWorkloadMixingAvailable(namespace, workloadMixing string, available bool) {
+	val := 0.0
+	if available {
+		val = 1.0
+	}
+	WorkloadMixingAvailable.WithLabelValues(namespace, workloadMixing).Set(val)
+}
+
 // SetTrackedPartitions sets the number of tracked partitions for a WorkloadMixing CR.
-func SetTrackedPartitions(workloadMixing string, count int) {
-	TrackedPartitions.WithLabelValues(workloadMixing).Set(float64(count))
+func SetTrackedPartitions(namespace, workloadMixing string, count int) {
+	TrackedPartitions.WithLabelValues(namespace, workloadMixing).Set(float64(count))
 }
 
 // DeleteWorkloadMixingMetrics cleans up partition gauges and resets WorkloadMixing-scoped metrics upon CR deletion.
-func DeleteWorkloadMixingMetrics(workloadMixing string) {
-	labels := prometheus.Labels{labelWorkloadMixing: workloadMixing}
+func DeleteWorkloadMixingMetrics(namespace, workloadMixing string) {
+	labels := prometheus.Labels{labelWorkloadMixingNamespace: namespace, labelWorkloadMixing: workloadMixing}
+	WorkloadMixingAvailable.DeletePartialMatch(labels)
 	TrackedPartitions.DeletePartialMatch(labels)
 	ActiveJobs.DeletePartialMatch(labels)
 	DroppedEvents.DeletePartialMatch(labels)
@@ -239,8 +266,8 @@ func DeleteWorkloadMixingMetrics(workloadMixing string) {
 }
 
 // RecordDroppedEvent increments the channel saturation dropped events counter.
-func RecordDroppedEvent(workloadMixing string) {
-	DroppedEvents.WithLabelValues(workloadMixing).Inc()
+func RecordDroppedEvent(namespace, workloadMixing string) {
+	DroppedEvents.WithLabelValues(namespace, workloadMixing).Inc()
 }
 
 // SetEventsQueueDepth updates the current event channel queue depth gauge.
@@ -249,8 +276,8 @@ func SetEventsQueueDepth(depth int) {
 }
 
 // DeleteSlurmClientMetrics cleans up metric series for a Slurm controller upon deletion.
-func DeleteSlurmClientMetrics(controller string) {
-	labels := prometheus.Labels{labelController: controller}
+func DeleteSlurmClientMetrics(namespace, controller string) {
+	labels := prometheus.Labels{labelControllerNamespace: namespace, labelController: controller}
 	SlurmClientStatus.DeletePartialMatch(labels)
 	SlurmPollerErrors.DeletePartialMatch(labels)
 	SlurmPollerDuration.DeletePartialMatch(labels)

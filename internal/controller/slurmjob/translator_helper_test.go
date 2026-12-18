@@ -63,17 +63,18 @@ const (
 	testHighPrioClass       = "high-prio-class"
 	testSlurmdMemoryLimit   = "8Gi"
 
-	wantLabelAppName      = "app.kubernetes.io/name"
-	wantLabelAppComponent = "app.kubernetes.io/component"
-	wantLabelAppManagedBy = "app.kubernetes.io/managed-by"
-	wantLabelSlurmJobID   = "k8s-bridge.x-k8s.io/slurm-job-id"
-	wantLabelSlurmJobName = "k8s-bridge.x-k8s.io/slurm-job-name"
-	wantLabelSlurmPart    = "k8s-bridge.x-k8s.io/slurm-partition"
-	wantLabelKueueQueue   = "kueue.x-k8s.io/queue-name"
-	wantLabelKueueClass   = "kueue.x-k8s.io/priority-class"
-	wantAppName           = "k8s-bridge"
-	wantComponentJobSet   = "jobset"
-	wantComponentWorker   = "worker"
+	wantLabelAppName              = "app.kubernetes.io/name"
+	wantLabelAppComponent         = "app.kubernetes.io/component"
+	wantLabelAppManagedBy         = "app.kubernetes.io/managed-by"
+	wantLabelSlurmJobID           = "k8s-bridge.x-k8s.io/slurm-job-id"
+	wantLabelSlurmJobName         = "k8s-bridge.x-k8s.io/slurm-job-name"
+	wantLabelSlurmPart            = "k8s-bridge.x-k8s.io/slurm-partition"
+	wantAnnotationSlurmController = "k8s-bridge.x-k8s.io/slurm-controller"
+	wantLabelKueueQueue           = "kueue.x-k8s.io/queue-name"
+	wantLabelKueueClass           = "kueue.x-k8s.io/priority-class"
+	wantAppName                   = "k8s-bridge"
+	wantComponentJobSet           = "jobset"
+	wantComponentWorker           = "worker"
 )
 
 func getTestController() *slinkyv1beta1.Controller {
@@ -162,6 +163,15 @@ func (b *testWMSpecBuilder) withPodTemplateLabels(labels map[string]string) *tes
 		b.spec.PodTemplate.Labels = make(map[string]string)
 	}
 	maps.Copy(b.spec.PodTemplate.Labels, labels)
+	return b
+}
+
+func (b *testWMSpecBuilder) withPodTemplateAnnotations(annotations map[string]string) *testWMSpecBuilder {
+	b.ensurePodTemplate()
+	if b.spec.PodTemplate.Annotations == nil {
+		b.spec.PodTemplate.Annotations = make(map[string]string)
+	}
+	maps.Copy(b.spec.PodTemplate.Annotations, annotations)
 	return b
 }
 
@@ -392,6 +402,11 @@ func (b *testJobBuilder) withFeatures(features string) *testJobBuilder {
 	return b
 }
 
+func (b *testJobBuilder) withExtra(extra string) *testJobBuilder {
+	b.job.Extra = ptr.To(extra)
+	return b
+}
+
 // withRequeue sets the requeue flag that slurmrestd reports for the job:
 // false for sbatch --no-requeue (or JobRequeue=0), true otherwise.
 func (b *testJobBuilder) withRequeue(requeue bool) *testJobBuilder {
@@ -433,6 +448,7 @@ func verifyTranslationSkip(t *testing.T, obj client.Object, err error) {
 
 type jobSetVerifier struct {
 	wantLabels       map[string]string
+	wantAnnotations  map[string]string
 	wantArgs         []string
 	verifyVolume     bool
 	wantRequests     corev1.ResourceList
@@ -470,6 +486,12 @@ func withLabels(wantLabels map[string]string) verifyJobSetOpt {
 		}
 		maps.Copy(merged, wantK8sBridgeLabels(wantComponentJobSet))
 		v.wantLabels = merged
+	}
+}
+
+func withAnnotations(wantAnnotations map[string]string) verifyJobSetOpt {
+	return func(v *jobSetVerifier) {
+		v.wantAnnotations = maps.Clone(wantAnnotations)
 	}
 }
 
@@ -604,6 +626,11 @@ func verifyJobSetOptions(t *testing.T, js *jobsetv1alpha2.JobSet, podSpec *corev
 	if v.wantLabels != nil {
 		if diff := cmp.Diff(v.wantLabels, js.Labels); diff != "" {
 			t.Errorf("Translate() returned unexpected JobSet labels (-want +got):\n%s", diff)
+		}
+	}
+	if v.wantAnnotations != nil {
+		if diff := cmp.Diff(v.wantAnnotations, js.Annotations); diff != "" {
+			t.Errorf("Translate() returned unexpected JobSet annotations (-want +got):\n%s", diff)
 		}
 	}
 	if v.wantArgs != nil {

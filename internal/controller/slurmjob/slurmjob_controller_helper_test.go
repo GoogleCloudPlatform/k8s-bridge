@@ -53,13 +53,15 @@ import (
 )
 
 const (
-	reconWmName          = "test-wm"
-	reconNamespace       = "test-ns"
-	reconControllerName  = "test-controller"
-	reconPartitionName   = "test-partition"
-	reconJobID           = 12345
-	reconJobIDStr        = "12345"
-	reconSlurmAuthSecret = "slurm-auth-slurm"
+	reconWmName                  = "test-wm"
+	reconNamespace               = "test-ns"
+	reconControllerName          = "test-controller"
+	reconPartitionName           = "test-partition"
+	reconJobID                   = 12345
+	reconJobIDStr                = "12345"
+	reconSlurmAuthSecret         = "slurm-auth-slurm"
+	testReasonReconciled         = "Reconciled"
+	testReasonLocalQueueNotFound = "LocalQueueNotFound"
 )
 
 func newPartConfigUnavailable422Error() error {
@@ -107,6 +109,16 @@ func setupReconcileTest(t *testing.T) (*runtime.Scheme, *k8sbridgev1alpha1.Workl
 				{Partition: reconPartitionName, LocalQueue: "some-queue"},
 			},
 		},
+		Status: k8sbridgev1alpha1.WorkloadMixingStatus{
+			Conditions: []metav1.Condition{
+				{
+					Type:               k8sbridgev1alpha1.ConditionTypeAvailable,
+					Status:             metav1.ConditionTrue,
+					ObservedGeneration: 0,
+					Reason:             testReasonReconciled,
+				},
+			},
+		},
 	}
 
 	req := ctrl.Request{
@@ -141,6 +153,9 @@ func newReconTestJobSet() *testJobSetBuilder {
 			LabelSlurmJobID:     reconJobIDStr,
 			LabelSlurmPartition: reconPartitionName,
 		}).
+		withAnnotations(map[string]string{
+			AnnotationSlurmController: reconControllerName,
+		}).
 		withOwnerReference(metav1.OwnerReference{
 			Kind: KindWorkloadMixing,
 			Name: reconWmName,
@@ -161,6 +176,16 @@ func (b *testJobBuilder) withTranslatedJobMarkers() *testJobBuilder {
 		withComment(fmt.Sprintf("Unheld by k8s-bridge: Kubernetes resource slurm-job-%d created successfully", jobID))
 }
 
+// withAutoHold sets the state that hack/job_submit.lua gives a job submitted to a WorkloadMixing
+// partition: pending, held with priority 0 (StateReason JobHeldUser), and the AutoHoldMarker comment.
+func (b *testJobBuilder) withAutoHold() *testJobBuilder {
+	return b.
+		withJobState(slurmapi.V0044JobInfoJobStatePENDING).
+		withHold(true).
+		withStateReason(ReasonJobHeldUser).
+		withComment(AutoHoldMarker)
+}
+
 func newReconTestJob() *testJobBuilder {
 	return newEmptyTestJob().withDefaultReconFields()
 }
@@ -176,6 +201,14 @@ func (b *testJobSetBuilder) withLabels(labels map[string]string) *testJobSetBuil
 		b.jobSet.Labels = make(map[string]string)
 	}
 	maps.Copy(b.jobSet.Labels, labels)
+	return b
+}
+
+func (b *testJobSetBuilder) withAnnotations(annotations map[string]string) *testJobSetBuilder {
+	if b.jobSet.Annotations == nil {
+		b.jobSet.Annotations = make(map[string]string)
+	}
+	maps.Copy(b.jobSet.Annotations, annotations)
 	return b
 }
 
@@ -247,13 +280,22 @@ type reconcileEnvConfig struct {
 	withoutController      bool
 	withoutSlurmClient     bool
 	emptyControllerRefName bool
+	wmModifiers            []func(*k8sbridgev1alpha1.WorkloadMixing)
 	extraObjects           []client.Object
 	interceptors           *interceptor.Funcs
 	pendingJobs            []slurmclienttypes.V0044JobInfo
 	partition              string
 	slurmUpdateError       error
 	slurmMutateOnUpdate    bool
-	podTemplate            *corev1.PodTemplateSpec
+	slurmDeleteJobError    error
+}
+
+func withWorkloadMixingModifier(fn func(*k8sbridgev1alpha1.WorkloadMixing)) reconcileEnvOpt {
+	return func(c *reconcileEnvConfig) {
+		if fn != nil {
+			c.wmModifiers = append(c.wmModifiers, fn)
+		}
+	}
 }
 
 func withExtraObjects(objs ...client.Object) reconcileEnvOpt {
@@ -263,9 +305,9 @@ func withExtraObjects(objs ...client.Object) reconcileEnvOpt {
 }
 
 func withWMPodTemplate(podTemplate *corev1.PodTemplateSpec) reconcileEnvOpt {
-	return func(c *reconcileEnvConfig) {
-		c.podTemplate = podTemplate
-	}
+	return withWorkloadMixingModifier(func(wm *k8sbridgev1alpha1.WorkloadMixing) {
+		wm.Spec.PodTemplate = podTemplate
+	})
 }
 
 func withWithoutController() reconcileEnvOpt {
@@ -309,6 +351,12 @@ func withSlurmUpdateError(err error, mutateOnUpdate bool) reconcileEnvOpt {
 	}
 }
 
+func withSlurmDeleteError(err error) reconcileEnvOpt {
+	return func(c *reconcileEnvConfig) {
+		c.slurmDeleteJobError = err
+	}
+}
+
 func newReconcileTestEnv(t *testing.T, opts ...reconcileEnvOpt) *reconcileTestEnv {
 	t.Helper()
 	var cfg reconcileEnvConfig
@@ -321,8 +369,8 @@ func newReconcileTestEnv(t *testing.T, opts ...reconcileEnvOpt) *reconcileTestEn
 	if cfg.emptyControllerRefName {
 		wm.Spec.ControllerRef.Name = ""
 	}
-	if cfg.podTemplate != nil {
-		wm.Spec.PodTemplate = cfg.podTemplate
+	for _, mod := range cfg.wmModifiers {
+		mod(wm)
 	}
 
 	var initObjs []client.Object
@@ -341,6 +389,7 @@ func newReconcileTestEnv(t *testing.T, opts ...reconcileEnvOpt) *reconcileTestEn
 	mockSlurm := &utils.SlurmClient{
 		UpdateError:    cfg.slurmUpdateError,
 		MutateOnUpdate: cfg.slurmMutateOnUpdate,
+		DeleteJobError: cfg.slurmDeleteJobError,
 	}
 	if len(cfg.pendingJobs) > 0 {
 		mockSlurm.SetPendingJobs(cfg.partition, cfg.pendingJobs)
@@ -402,6 +451,9 @@ func (e *reconcileTestEnv) verifyJobSetCreated(wantQueue string, wantJobID strin
 	}
 	if !slices.Contains(js.Finalizers, FinalizerJobSet) {
 		e.t.Errorf("Expected JobSet to contain finalizer %q, got %v", FinalizerJobSet, js.Finalizers)
+	}
+	if js.Annotations[AnnotationSlurmController] != reconControllerName {
+		e.t.Errorf("Expected JobSet controller annotation %q, got %q", reconControllerName, js.Annotations[AnnotationSlurmController])
 	}
 	if wantQueue != "" && js.Labels[LabelKueueQueue] != wantQueue {
 		e.t.Errorf("Expected JobSet queue label %q, got %q", wantQueue, js.Labels[LabelKueueQueue])
@@ -503,18 +555,11 @@ func (e *reconcileTestEnv) verifySlurmCancellation(wantCommentSubstr string) {
 		if len(updatedJobs) != 1 {
 			e.t.Fatalf("Expected 1 job update for comment, got %d", len(updatedJobs))
 		}
-		update := updatedJobs[0]
-		if update.JobID != reconJobID {
-			e.t.Errorf("Expected update for job %d, got %d", reconJobID, update.JobID)
+		if updatedJobs[0].JobID != reconJobID {
+			e.t.Errorf("Expected update for job %d, got %d", reconJobID, updatedJobs[0].JobID)
 		}
-		reqMsg, ok := update.Req.(slurmapi.V0044JobDescMsg)
-		if !ok {
-			e.t.Fatalf("Expected update request to be V0044JobDescMsg, got %T", update.Req)
-		}
-		if reqMsg.Comment == nil {
-			e.t.Errorf("Expected comment to be set")
-		} else if !strings.Contains(*reqMsg.Comment, wantCommentSubstr) {
-			e.t.Errorf("Expected comment to contain %q, got %q", wantCommentSubstr, *reqMsg.Comment)
+		if comment := e.firstUpdatedComment(); !strings.Contains(comment, wantCommentSubstr) {
+			e.t.Errorf("Expected comment to contain %q, got %q", wantCommentSubstr, comment)
 		}
 	}
 
@@ -522,6 +567,20 @@ func (e *reconcileTestEnv) verifySlurmCancellation(wantCommentSubstr string) {
 	if len(deletedJobs) != 1 || deletedJobs[0] != reconJobID {
 		e.t.Errorf("Expected job %d to be deleted, got %v", reconJobID, deletedJobs)
 	}
+}
+
+// firstUpdatedComment returns the comment set by the first Slurm job update.
+func (e *reconcileTestEnv) firstUpdatedComment() string {
+	e.t.Helper()
+	updates := e.mockSlurm.GetUpdatedJobs()
+	if len(updates) == 0 {
+		e.t.Fatalf("Expected a Slurm job update, got none")
+	}
+	reqMsg, ok := updates[0].Req.(slurmapi.V0044JobDescMsg)
+	if !ok || reqMsg.Comment == nil {
+		e.t.Fatalf("Expected the first Slurm job update to set a comment, got %+v", updates[0].Req)
+	}
+	return *reqMsg.Comment
 }
 
 func (e *reconcileTestEnv) verifySlurmNodesDeleted(wantNodes ...string) {
@@ -545,9 +604,9 @@ func (e *reconcileTestEnv) verifyNoSlurmUpdates() {
 }
 
 func (e *reconcileTestEnv) jobsDiscoveredCount() float64 {
-	return testutil.ToFloat64(metrics.JobsDiscovered.WithLabelValues(reconWmName, reconPartitionName))
+	return testutil.ToFloat64(metrics.JobsDiscovered.WithLabelValues(reconNamespace, reconWmName, reconPartitionName))
 }
 
 func (e *reconcileTestEnv) jobsSyncCount(status, reason string) float64 {
-	return testutil.ToFloat64(metrics.JobsSync.WithLabelValues(status, reason, reconWmName, reconPartitionName))
+	return testutil.ToFloat64(metrics.JobsSync.WithLabelValues(status, reason, reconNamespace, reconWmName, reconPartitionName))
 }
