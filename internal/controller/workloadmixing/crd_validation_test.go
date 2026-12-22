@@ -26,6 +26,7 @@ import (
 	. "github.com/onsi/gomega"
 	corev1 "k8s.io/api/core/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
+	"k8s.io/apimachinery/pkg/api/resource"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
 	"k8s.io/apimachinery/pkg/runtime/schema"
@@ -40,6 +41,7 @@ import (
 const (
 	testCRDControllerName = "slurm"
 	testK8sGPUResource    = "nvidia.com/gpu"
+	testSlurmdImage       = "slurmd:latest"
 	colTypeString         = "string"
 )
 
@@ -61,6 +63,24 @@ func validWorkloadMixing(name string) *k8sbridgev1alpha1.WorkloadMixing {
 				},
 			},
 		},
+	}
+}
+
+func containerWithLimits(name, limCPU, limMem string) corev1.Container {
+	var limits corev1.ResourceList
+	if limCPU != "" || limMem != "" {
+		limits = corev1.ResourceList{}
+		if limCPU != "" {
+			limits[corev1.ResourceCPU] = resource.MustParse(limCPU)
+		}
+		if limMem != "" {
+			limits[corev1.ResourceMemory] = resource.MustParse(limMem)
+		}
+	}
+	return corev1.Container{
+		Name:      name,
+		Image:     "busybox:latest",
+		Resources: corev1.ResourceRequirements{Limits: limits},
 	}
 }
 
@@ -146,7 +166,7 @@ var _ = Describe("WorkloadMixing CRD Validation", func() {
 			wm.Spec.PodTemplate = &corev1.PodTemplateSpec{
 				Spec: corev1.PodSpec{
 					RestartPolicy: corev1.RestartPolicyAlways,
-					Containers:    []corev1.Container{{Name: slurmjob.ContainerSlurmd, Image: "slurmd:latest"}},
+					Containers:    []corev1.Container{{Name: slurmjob.ContainerSlurmd, Image: testSlurmdImage}},
 				},
 			}
 		}, "restartPolicy"),
@@ -158,6 +178,27 @@ var _ = Describe("WorkloadMixing CRD Validation", func() {
 				},
 			}
 		}, slurmjob.ContainerSlurmd),
+		Entry("podTemplate non-slurmd container without CPU and memory limits", func(wm *k8sbridgev1alpha1.WorkloadMixing) {
+			wm.Spec.PodTemplate = &corev1.PodTemplateSpec{Spec: corev1.PodSpec{
+				Containers: []corev1.Container{containerWithLimits("sidecar", "", "")},
+			}}
+		}, "non-slurmd containers"),
+		Entry("podTemplate non-slurmd container missing memory limit", func(wm *k8sbridgev1alpha1.WorkloadMixing) {
+			wm.Spec.PodTemplate = &corev1.PodTemplateSpec{Spec: corev1.PodSpec{
+				Containers: []corev1.Container{containerWithLimits("sidecar", "100m", "")},
+			}}
+		}, "non-slurmd containers"),
+		Entry("podTemplate non-slurmd container missing CPU limit", func(wm *k8sbridgev1alpha1.WorkloadMixing) {
+			wm.Spec.PodTemplate = &corev1.PodTemplateSpec{Spec: corev1.PodSpec{
+				Containers: []corev1.Container{containerWithLimits("sidecar", "", "64Mi")},
+			}}
+		}, "non-slurmd containers"),
+		Entry("podTemplate initContainer named slurmd without CPU and memory limits", func(wm *k8sbridgev1alpha1.WorkloadMixing) {
+			wm.Spec.PodTemplate = &corev1.PodTemplateSpec{Spec: corev1.PodSpec{
+				InitContainers: []corev1.Container{containerWithLimits(slurmjob.ContainerSlurmd, "", "")},
+				Containers:     []corev1.Container{{Name: slurmjob.ContainerSlurmd, Image: testSlurmdImage}},
+			}}
+		}, "initContainers"),
 	)
 
 	It("rejects duplicate untyped mappedResources when one omits resourceType and one sets empty string", func() {
@@ -218,7 +259,21 @@ spec:
 		wm.Spec.PodTemplate = &corev1.PodTemplateSpec{
 			Spec: corev1.PodSpec{
 				RestartPolicy: corev1.RestartPolicyOnFailure,
-				Containers:    []corev1.Container{{Name: "sidecar", Image: "busybox:latest"}},
+				Containers:    []corev1.Container{containerWithLimits("sidecar", "100m", "64Mi")},
+			},
+		}
+		Expect(k8sClient.Create(ctx, wm, client.DryRunAll)).To(Succeed())
+	})
+
+	It("accepts helper containers and initContainers with CPU and memory limits while allowing slurmd without limits", func() {
+		wm := validWorkloadMixing("valid-helper-limits")
+		wm.Spec.PodTemplate = &corev1.PodTemplateSpec{
+			Spec: corev1.PodSpec{
+				InitContainers: []corev1.Container{containerWithLimits("init", "100m", "64Mi")},
+				Containers: []corev1.Container{
+					{Name: slurmjob.ContainerSlurmd, Image: testSlurmdImage},
+					containerWithLimits("sidecar", "100m", "64Mi"),
+				},
 			},
 		}
 		Expect(k8sClient.Create(ctx, wm, client.DryRunAll)).To(Succeed())

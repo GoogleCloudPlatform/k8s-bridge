@@ -45,6 +45,10 @@ spec:
               valueFrom:
                 fieldRef:
                   fieldPath: metadata.labels['jobset.sigs.k8s.io/job-index']
+          resources:
+            limits:
+              cpu: 50m
+              memory: 64Mi
           securityContext:
             allowPrivilegeEscalation: false
             capabilities:
@@ -77,6 +81,10 @@ spec:
           # `sleep` as PID 1 ignores SIGTERM (the kernel drops default-action signals to PID 1),
           # which made every pod wait out the full 30s termination grace period. Trap it instead.
           command: ["sh", "-c", "trap 'exit 0' TERM; sleep 3600 & wait"]
+          resources:
+            limits:
+              cpu: 50m
+              memory: 64Mi
           securityContext:
             allowPrivilegeEscalation: false
             capabilities:
